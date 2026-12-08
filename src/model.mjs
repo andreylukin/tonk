@@ -4,6 +4,9 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_COMMAND_CHARS = 32_000;
 const MAX_TOOL_CALLS = 8;
 const MAX_IMAGE_BASE64 = 12 * 1024 * 1024;
+const MAX_ERROR_BYTES = 65_536;
+/** Models observed to require the OpenAI Responses API, keyed by `${url} ${model}`. */
+const openAIResponsesOnly = new Map();
 const BASH_SCHEMA = {
   type: 'object',
   properties: { command: { type: 'string', description: 'The Bash command to execute.' } },
@@ -161,6 +164,70 @@ function openAIMessage(message) {
   return { role: message.role, content: message.content };
 }
 
+function responsesUrl(url) {
+  return url.replace(/\/chat\/completions$/, '/responses');
+}
+
+/** Translate the canonical transcript into Responses API input items. */
+function responsesInput(canonical) {
+  const input = [];
+  for (const message of canonical) {
+    if (message.role === 'tool') {
+      input.push({ type: 'function_call_output', call_id: message.toolCallId, output: message.content });
+      continue;
+    }
+    if (message.role === 'user') {
+      const content = [];
+      if (message.content) content.push({ type: 'input_text', text: message.content });
+      for (const image of message.images || []) {
+        content.push({ type: 'input_image', image_url: `data:${image.mimeType};base64,${image.data}` });
+      }
+      if (!content.length) content.push({ type: 'input_text', text: '' });
+      input.push({ role: 'user', content });
+      continue;
+    }
+    if (message.content) input.push({ role: 'assistant', content: [{ type: 'output_text', text: message.content }] });
+    for (const call of message.toolCalls || []) {
+      input.push({ type: 'function_call', call_id: call.id, name: call.name, arguments: JSON.stringify(call.arguments) });
+    }
+  }
+  return input;
+}
+
+function responsesBody({ model, system, canonical, maxTokens }) {
+  return {
+    model,
+    ...(system ? { instructions: text(system) } : {}),
+    input: responsesInput(canonical),
+    tools: [{ type: 'function', name: 'bash', description: BASH_DESCRIPTION, parameters: BASH_SCHEMA, strict: true }],
+    max_output_tokens: Math.floor(maxTokens),
+  };
+}
+
+function responsesResult(payload) {
+  if (!Array.isArray(payload.output)) throw new ModelError('The provider returned no message.', { code: 'INVALID_RESPONSE' });
+  if (payload.status === 'incomplete' && payload.incomplete_details?.reason === 'max_output_tokens') {
+    throw new ModelError('The model reached its output limit before finishing. Increase the output limit or narrow the task.', { code: 'OUTPUT_LIMIT' });
+  }
+  const textParts = [];
+  const calls = [];
+  for (const item of payload.output) {
+    if (item?.type === 'message') {
+      for (const part of item.content || []) {
+        if (part?.type === 'output_text') textParts.push(text(part.text));
+        if (part?.type === 'refusal') textParts.push(text(part.refusal));
+      }
+    } else if (item?.type === 'function_call') {
+      calls.push({ id: text(item.call_id), name: item.name, arguments: item.arguments });
+    }
+  }
+  return {
+    text: textParts.join('\n'),
+    toolCalls: toolCalls(calls),
+    usage: { inputTokens: number(payload.usage?.input_tokens), outputTokens: number(payload.usage?.output_tokens) },
+  };
+}
+
 function anthropicMessages(messages) {
   const result = [];
   for (const message of messages) {
@@ -252,35 +319,55 @@ export async function complete({ settings = {}, messages, system = '', signal, f
   if (!canonical.length) throw new ModelError('The task has no messages.', { code: 'INVALID_TRANSCRIPT' });
   const maxTokens = Math.max(256, Math.min(32_768, Number(settings.maxOutputTokens) || 8192));
   const headers = { 'content-type': 'application/json' };
+  const modelName = settings.model.trim();
+  const responsesKey = `${url} ${modelName}`;
+  let useResponses = provider === 'openai' && openAIResponsesOnly.has(responsesKey);
   let body;
   if (provider === 'anthropic') {
     headers['x-api-key'] = apiKey;
     headers['anthropic-version'] = settings.anthropicVersion || '2023-06-01';
     body = {
-      model: settings.model.trim(),
+      model: modelName,
       system: text(system),
       max_tokens: Math.floor(maxTokens),
       messages: anthropicMessages(canonical),
       tools: [{ name: 'bash', description: BASH_DESCRIPTION, input_schema: BASH_SCHEMA }],
     };
+  } else if (useResponses) {
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+    body = responsesBody({ model: modelName, system, canonical, maxTokens });
   } else {
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
     body = {
-      model: settings.model.trim(),
+      model: modelName,
       messages: [...(system ? [{ role: 'system', content: text(system) }] : []), ...canonical.map(openAIMessage)],
       tools: [{ type: 'function', function: { name: 'bash', description: BASH_DESCRIPTION, parameters: BASH_SCHEMA, strict: true } }],
       ...(provider === 'compatible' ? { max_tokens: Math.floor(maxTokens) } : { max_completion_tokens: Math.floor(maxTokens) }),
     };
   }
   let response;
-  try {
-    response = await fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'error' });
-  } catch (error) {
-    if (signal?.aborted || error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
-    // Provider and network errors can contain keys, endpoints, or prompt excerpts.
-    throw new ModelError('Could not reach the model provider. Check the API URL and network connection.', { code: 'NETWORK_ERROR' });
-  }
-  if (!response.ok) {
+  for (;;) {
+    try {
+      response = await fetchImpl(useResponses ? responsesUrl(url) : url, { method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'error' });
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
+      // Provider and network errors can contain keys, endpoints, or prompt excerpts.
+      throw new ModelError('Could not reach the model provider. Check the API URL and network connection.', { code: 'NETWORK_ERROR' });
+    }
+    if (response.ok) break;
+    // Newer reasoning models reject function tools on chat/completions and name
+    // /v1/responses in the 400 body; switch APIs for this model and retry once.
+    if (provider === 'openai' && !useResponses && response.status === 400) {
+      let detail = '';
+      try { detail = (await response.text()).slice(0, MAX_ERROR_BYTES); } catch { /* fall through to the generic error */ }
+      if (detail.includes('/v1/responses')) {
+        openAIResponsesOnly.set(responsesKey, true);
+        useResponses = true;
+        body = responsesBody({ model: modelName, system, canonical, maxTokens });
+        continue;
+      }
+      throw httpError(response);
+    }
     await response.body?.cancel?.().catch(() => {});
     throw httpError(response);
   }
@@ -304,6 +391,8 @@ export async function complete({ settings = {}, messages, system = '', signal, f
         outputTokens: number(payload.usage?.output_tokens),
       },
     };
+  } else if (useResponses) {
+    result = responsesResult(payload);
   } else {
     const choice = payload.choices?.[0];
     if (!choice?.message) throw new ModelError('The provider returned no message.', { code: 'INVALID_RESPONSE' });

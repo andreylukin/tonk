@@ -157,3 +157,59 @@ test('untrimmed context unchanged and prompt explains durable waits and evidence
   assert.match(prompt, /Do not assume an email/);
   assert.match(prompt, /Find options/);
 });
+
+const responsesSettings = { provider: 'openai', apiKey: 'secret-test-key', model: 'test-responses-model' };
+
+test('OpenAI adapter falls back to the Responses API when chat/completions rejects tools', async () => {
+  const requests = [];
+  const result = await complete({ settings: responsesSettings, system: 'Be useful', messages: [
+    { role: 'user', content: 'Inspect files' },
+    { role: 'assistant', content: '', toolCalls: [call('a')] },
+    { role: 'tool', content: 'a', toolCallId: 'a' },
+  ], fetchImpl: async (url, init) => {
+    requests.push({ url, body: JSON.parse(init.body) });
+    if (requests.length === 1) {
+      return new Response(JSON.stringify({ error: { message: "Function tools with reasoning_effort are not supported for test-responses-model in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'." } }), { status: 400 });
+    }
+    return jsonResponse({ status: 'completed', output: [
+      { type: 'reasoning', summary: [] },
+      { type: 'function_call', call_id: 'fc_1', name: 'bash', arguments: '{"command":"pwd"}' },
+      { type: 'message', content: [{ type: 'output_text', text: 'Checking' }] },
+    ], usage: { input_tokens: 30, output_tokens: 12 } });
+  } });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].url, 'https://api.openai.com/v1/chat/completions');
+  assert.equal(requests[1].url, 'https://api.openai.com/v1/responses');
+  const body = requests[1].body;
+  assert.equal(body.instructions, 'Be useful');
+  assert.equal(body.max_output_tokens, 8192);
+  assert.equal(body.tools.length, 1);
+  assert.equal(body.tools[0].type, 'function');
+  assert.equal(body.tools[0].name, 'bash');
+  assert.equal(body.tools[0].strict, true);
+  assert.equal(body.tools[0].function, undefined);
+  assert.deepEqual(body.input, [
+    { role: 'user', content: [{ type: 'input_text', text: 'Inspect files' }] },
+    { type: 'function_call', call_id: 'a', name: 'bash', arguments: '{"command":"printf \'a\'"}' },
+    { type: 'function_call_output', call_id: 'a', output: 'a' },
+  ]);
+  assert.deepEqual(result, { text: 'Checking', toolCalls: [{ id: 'fc_1', name: 'bash', arguments: { command: 'pwd' } }], usage: { inputTokens: 30, outputTokens: 12 } });
+
+  // The model is remembered: the next call goes straight to /v1/responses.
+  let directUrl;
+  const again = await complete({ settings: responsesSettings, messages: [{ role: 'user', content: 'hi' }], fetchImpl: async (url, init) => {
+    directUrl = url;
+    return jsonResponse({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Hi' }] }], usage: { input_tokens: 5, output_tokens: 2 } });
+  } });
+  assert.equal(directUrl, 'https://api.openai.com/v1/responses');
+  assert.equal(again.text, 'Hi');
+});
+
+test('OpenAI adapter reports an ordinary 400 without switching APIs', async () => {
+  let count = 0;
+  await assert.rejects(complete({ settings: { ...settings, model: 'test-plain-400-model' }, messages: [{ role: 'user', content: 'hi' }], fetchImpl: async () => {
+    count++;
+    return new Response(JSON.stringify({ error: { message: 'The model `test-plain-400-model` does not exist' } }), { status: 400 });
+  } }), error => error.code === 'PROVIDER_HTTP_ERROR' && error.status === 400);
+  assert.equal(count, 1);
+});
