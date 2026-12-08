@@ -1,0 +1,15 @@
+# Example Linux user service. Replace both /absolute/path values before installing.
+[Unit]
+Description=tonk personal agent
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/absolute/path/tonk
+ExecStart=/absolute/path/to/node /absolute/path/tonk/src/server.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

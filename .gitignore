@@ -1,0 +1,8 @@
+node_modules/
+.tonk/
+.env
+.env.*
+!.env.example
+test-results/
+*.log
+*.zip
