@@ -39,9 +39,11 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
     // A local development proxy may preserve its own loopback port in Host.
     // Keep DNS-rebinding protection and require mutations to share that exact origin.
     const loopbackHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/;
-    if (!loopbackHost.test(req.headers.host || '')) return json(res, { error: 'Tonk accepts local connections only' }, 403);
+    const tonkHost = process.env.TONK_HOST || '';
+    const reqHost = req.headers.host || '';
+    if (reqHost !== tonkHost && !loopbackHost.test(reqHost)) return json(res, { error: 'Tonk accepts local connections only' }, 403);
     const origin = req.headers.origin;
-    if (origin && origin !== `http://${req.headers.host}`) return json(res, { error: 'Cross-origin requests are not allowed' }, 403);
+    if (origin && origin !== `http://${reqHost}` && origin !== `https://${tonkHost}`) return json(res, { error: 'Cross-origin requests are not allowed' }, 403);
     try {
       const url = new URL(req.url, `http://${req.headers.host}`), path = url.pathname, method = req.method;
       if (path === '/internal/command' && method === 'POST') {
