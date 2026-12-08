@@ -51,7 +51,7 @@
               <form class="composer" id="chat-form">
                 <div id="reply-context" class="reply-context hidden"><div><strong>Answering tonk’s question</strong><span id="reply-question"></span></div><button type="button" id="clear-reply">New task</button></div>
                 <label class="sr-only" for="message-input">Message tonk</label>
-                <textarea id="message-input" placeholder="Tell tonk what you need…" rows="2" maxlength="30000"></textarea>
+                <textarea id="message-input" aria-label="Message" aria-keyshortcuts="Meta+Backspace" placeholder="Tell tonk what you need…" rows="2" maxlength="30000"></textarea>
                 <div id="schedule-field" class="schedule-field hidden"><label for="schedule-input">Start at</label><input type="datetime-local" id="schedule-input"><button type="button" class="icon-button" id="clear-schedule" aria-label="Remove schedule"><span data-icon="close"></span></button></div>
                 <div class="composer-actions"><div class="composer-tools"><button type="button" class="composer-tool" id="schedule-button" title="Schedule this task"><span data-icon="clock"></span><span>Schedule</span></button><span class="composer-separator"></span><button type="button" id="model-label" class="model-label" title="Model settings">No model connected</button></div><button type="submit" class="send-button" id="send-button" aria-label="Send message"><span data-icon="arrow-up"></span></button></div>
                 <div id="model-notice" class="model-notice hidden"><span class="setup-dot"></span><span>Connect a model to start working together.</span><button type="button" id="connect-model">Connect model<span data-icon="arrow-right"></span></button></div>

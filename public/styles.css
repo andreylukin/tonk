@@ -192,6 +192,10 @@ img { display: block; }
 .message-header { display: flex; align-items: center; gap: 9px; margin-bottom: 9px; color: #60734f; font-size: .75rem; }
 .message-header strong { font-weight: 600; color: #4d623e; }
 .message-header time { font-size: .625rem; color: #60734f; }
+.message-copy { margin-left: auto; min-height: 28px; padding: 5px 8px; background: transparent; border-radius: 5px; color: #5a6d49; font-size: .6875rem; line-height: 1.2; }
+.message-copy:hover, .message-copy:focus-visible { background: #edf1e6; color: #344b28; }
+.message-copy[aria-busy="true"] { cursor: progress; }
+.clipboard-buffer { position: fixed; left: -10000px; top: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
 .message-avatar { width: 25px; height: 25px; display: grid; place-items: center; background: #e9efe0; border-radius: 7px; color: #6d8559; font-size: .6875rem; font-weight: 600; }
 .message-avatar.tonk { background: transparent; }
 .message-avatar.tonk img { width: 25px; height: 21px; }

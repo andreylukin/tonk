@@ -297,7 +297,65 @@ function renderText(text) {
   });
   return wrapper;
 }
+function captureTextSelection() {
+  const focused=document.activeElement, selection=document.getSelection();
+  const input=focused && typeof focused.selectionStart==='number' ? {start:focused.selectionStart,end:focused.selectionEnd,direction:focused.selectionDirection,value:focused.value} : null;
+  return {focused,input,ranges:selection?Array.from({length:selection.rangeCount},(_,i)=>selection.getRangeAt(i).cloneRange()):[]};
+}
+function restoreTextSelection(saved) {
+  if(!saved)return;
+  if(saved.focused?.isConnected) saved.focused.focus({preventScroll:true});
+  if(saved.input) {
+    if(saved.focused?.isConnected&&saved.focused.value===saved.input.value)saved.focused.setSelectionRange(saved.input.start,saved.input.end,saved.input.direction);
+  } else if(saved.ranges.every(range=>range.startContainer.isConnected&&range.endContainer.isConnected)) {
+    const selection=document.getSelection();
+    if(selection){selection.removeAllRanges();for(const range of saved.ranges)selection.addRange(range);}
+  }
+}
+function copyTextFallback(text) {
+  const saved=captureTextSelection(), buffer=el('textarea','clipboard-buffer');
+  buffer.value=text;buffer.readOnly=true;buffer.tabIndex=-1;buffer.setAttribute('aria-hidden','true');
+  (document.querySelector('dialog[open]')||document.body).append(buffer);
+  try {
+    buffer.select();
+    if(!document.execCommand('copy'))throw new Error('Clipboard access is unavailable.');
+  } finally {buffer.remove();restoreTextSelection(saved);}
+}
+async function copyMessage(record) {
+  if(record.copying)return;
+  const saved=record.copyOrigin||captureTextSelection(), text=record.content;
+  record.copyOrigin=null;record.copying=true;record.copyButton.setAttribute('aria-busy','true');
+  try {
+    try {
+      if(!navigator.clipboard?.writeText)throw new Error('Clipboard API is unavailable.');
+      await navigator.clipboard.writeText(text);
+    } catch {copyTextFallback(text);}
+    toast('Message copied.');
+  } catch {toast('Could not copy automatically. Select the message text and use Copy.',true);}
+  finally {
+    record.copying=false;record.copyButton.removeAttribute('aria-busy');
+    // An asynchronous clipboard prompt must not steal focus from a later action.
+    if(document.activeElement===record.copyButton)restoreTextSelection(saved);
+  }
+}
+function createMessageRecord(message, key) {
+  const user=message.role==='user', entry=el('article',`message ${user?'user':'assistant'}`);
+  entry.dataset.messageId=key;
+  const head=el('div','message-header'), avatar=el('span',`message-avatar${user?'':' tonk'}`,user?'Y':'');
+  if(!user){const img=el('img');img.src='/tank.svg';img.alt='';avatar.append(img);}
+  const time=el('time','',clockLabel(message.createdAt));if(message.createdAt)time.dateTime=message.createdAt;
+  const record={entry,head,time,content:String(message.content??''),role:message.role,createdAt:message.createdAt,replyButton:null,pendingTaskId:null,copyOrigin:null,copying:false};
+  const copy=button('Copy','message-copy',()=>copyMessage(record));copy.setAttribute('aria-label','Copy message');copy.title='Copy message';
+  copy.addEventListener('pointerdown',e=>{if(e.button===0)record.copyOrigin=captureTextSelection();});
+  copy.addEventListener('pointercancel',()=>{record.copyOrigin=null;});
+  copy.addEventListener('keydown',()=>{record.copyOrigin=null;});
+  record.copyButton=copy;record.body=renderText(record.content);
+  head.append(avatar,el('strong','',user?'You':'tonk'),time,copy);entry.append(head,record.body);
+  return record;
+}
 let messageFingerprint = '';
+let renderedMessageConversation, welcomeMessage=null, workingMessage=null;
+const messageRecords=new Map();
 function renderMessages() {
   const messages = state.messages.filter(m => (!m.conversationId || m.conversationId === activeConversation) && !['tool','system'].includes(m.role));
   const running = state.tasks.filter(t => t.conversationId === activeConversation && ['running','queued'].includes(t.status));
@@ -305,23 +363,37 @@ function renderMessages() {
   if (fingerprint === messageFingerprint) return;
   messageFingerprint = fingerprint;
   const scroll = $('chat-scroll'); const wasAtBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
-  const list = $('chat-messages'); list.replaceChildren();
+  const list = $('chat-messages');
+  if(renderedMessageConversation!==activeConversation){list.replaceChildren();messageRecords.clear();welcomeMessage=null;workingMessage=null;renderedMessageConversation=activeConversation;}
   $('chat-column').classList.toggle('is-empty',!messages.length);
   setHidden($('chat-starters'),Boolean(messages.length));
-  if (!messages.length) list.append(welcome());
-  for (const message of messages) {
-    if (message.role === 'tool' || message.role === 'system') continue;
-    const user = message.role === 'user';
-    const entry = el('article',`message ${user ? 'user' : 'assistant'}`);
-    const head = el('div','message-header'); const avatar = el('span',`message-avatar${user ? '' : ' tonk'}`,user ? 'Y' : '');
-    if (!user) { const img = el('img');img.src='/tank.svg';img.alt='';avatar.append(img); }
-    const time = el('time','',clockLabel(message.createdAt)); if (message.createdAt) time.dateTime=message.createdAt;
-    head.append(avatar,el('strong','',user ? 'You' : 'tonk'),time);
-    entry.append(head,renderText(message.content)); list.append(entry);
+  if(messages.length){welcomeMessage?.remove();welcomeMessage=null;}
+  else if(!welcomeMessage){welcomeMessage=welcome();list.prepend(welcomeMessage);}
+  const retained=new Set(), ordered=[];
+  for (const [index,message] of messages.entries()) {
+    const key=message.id||`${message.role}:${message.createdAt||''}:${index}`;
+    let record=messageRecords.get(key);
+    if(!record||record.role!==message.role){record?.entry.remove();record=createMessageRecord(message,key);messageRecords.set(key,record);}
+    retained.add(key);ordered.push(record.entry);
+    const content=String(message.content??'');
+    if(record.content!==content){const body=renderText(content);record.body.replaceWith(body);record.body=body;record.content=content;}
+    if(record.createdAt!==message.createdAt){record.time.textContent=clockLabel(message.createdAt);if(message.createdAt)record.time.dateTime=message.createdAt;else record.time.removeAttribute('datetime');record.createdAt=message.createdAt;}
     const pending=state.tasks.find(t=>t.id===message.taskId&&t.status==='waiting'&&t.question===message.content);
-    if(pending)entry.append(button('Answer this question','message-reply',()=>selectReply(pending.id),'chat'));
+    if(record.pendingTaskId!==(pending?.id||null)){
+      record.replyButton?.remove();record.replyButton=pending?button('Answer this question','message-reply',()=>selectReply(pending.id),'chat'):null;record.pendingTaskId=pending?.id||null;
+      if(record.replyButton)record.entry.append(record.replyButton);
+    }
   }
-  if (running.length) { const line = el('div','working-line'); const dots = el('span','working-dots'); for(let i=0;i<3;i++) dots.append(el('i')); line.append(dots,document.createTextNode(running.some(t=>t.status==='running') ? 'Working on it…' : running.every(t=>t.scheduledAt)?'Scheduled for later.':'Ready to start.')); list.append(line); }
+  for(const [key,record] of messageRecords){if(!retained.has(key)){record.entry.remove();messageRecords.delete(key);}}
+  // Only insert new or actually reordered entries. Re-appending an unchanged
+  // selected node would discard the browser's text selection in some browsers.
+  let next=list.firstChild;
+  for(const entry of ordered){if(entry===next)next=next.nextSibling;else list.insertBefore(entry,next);}
+  if(running.length){
+    const label=running.some(t=>t.status==='running')?'Working on it…':running.every(t=>t.scheduledAt)?'Scheduled for later.':'Ready to start.';
+    if(!workingMessage){workingMessage=el('div','working-line');const dots=el('span','working-dots');for(let i=0;i<3;i++)dots.append(el('i'));workingMessage.append(dots,document.createTextNode(label));list.append(workingMessage);}
+    else if(workingMessage.lastChild.nodeValue!==label)workingMessage.lastChild.nodeValue=label;
+  } else {workingMessage?.remove();workingMessage=null;}
   if (wasAtBottom || submitting) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
 }
 function taskStatus(task) {
@@ -549,7 +621,21 @@ $('chat-form').addEventListener('submit',async(e)=>{
   }catch(err){toast(err.message,true);}finally{submitting=false;$('send-button').disabled=false;if(activeConversation===sentConversation&&activeView==='chat'&&!document.querySelector('dialog[open]'))$('message-input').focus();}
 });
 $('message-input').addEventListener('input',()=>{resizeComposer();saveDraft();});
-$('message-input').addEventListener('keydown',(e)=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('chat-form').requestSubmit();}});
+$('message-input').addEventListener('keydown',(e)=>{
+  if(e.isComposing || e.keyCode===229)return;
+  if(e.key==='Backspace'&&e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.shiftKey){
+    e.preventDefault();
+    const input=$('message-input');
+    if(!input.value)return;
+    input.select();
+    // A native editing command preserves Undo; direct value assignment does not.
+    try { document.execCommand('delete'); } catch { /* Use the selection API below when unavailable. */ }
+    if(input.value){input.setRangeText('',0,input.value.length,'start');input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));}
+    resizeComposer();saveDraft();
+    return;
+  }
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('chat-form').requestSubmit();}
+});
 $('new-chat').addEventListener('click',newConversation);
 $('new-task').addEventListener('click',startNewTask);
 document.querySelectorAll('[data-view]').forEach(n=>n.addEventListener('click',()=>setView(n.dataset.view)));

@@ -43,6 +43,15 @@ The standalone Playwright UI suite was **not completed** in this environment: th
 
 The later Show browser / Minimize browser controls passed syntax and protocol/lifecycle checks. Native window minimization on a real desktop or WSL GUI, and live-model sign-in handoff behavior, have not been verified in this environment.
 
+After the chat-editing update, the actual app with the temporary QA fixture was checked in the supported Chromium browser:
+
+- A real clipboard round trip preserved multiline text, Unicode, and emoji; native cut and paste worked.
+- Meta+Backspace cleared the entire composer and native Undo restored the draft. The cleared draft stayed empty after switching away and back.
+- Copy message wrote the original multiline message to the clipboard.
+- Selected message text remained copyable while another tab resumed a task, changing its status and appending its answer through real SSE updates. The clipboard was reset to a marker before the final copy to ensure this was not a stale clipboard result.
+
+These checks used Chromium on Linux, with Control for native clipboard/Undo shortcuts and Meta+Backspace for the added clear shortcut. Native macOS and Firefox editing have not been checked. The standalone browser script now contains equivalent clipboard and selection regression coverage, but remains unrun here.
+
 ## Not claimed
 
 - No live paid-provider inference or quality benchmark was run.

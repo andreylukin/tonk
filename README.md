@@ -55,6 +55,8 @@ Generated files can be downloaded from task details. Tasks show live command rec
 
 Start in Chat, then use **Work** to review questions, active tasks, and completed results. **Needs you** brings questions, failures, and interrupted tasks to the front. Conversation activity stays beside the conversation it belongs to, and the composer keeps separate drafts when you switch conversations.
 
+The message box supports normal text copy, cut, paste, and Undo. **Command+Backspace** clears the whole chat draft; other fields retain their normal editing shortcuts. Each chat message has a **Copy** action for its original text, including code and line breaks. Background task updates preserve text selections in unchanged messages.
+
 The interface uses the existing tonk tank mark, forest-green navigation, and orange action color. Its layout was informed by inspected Mobbin references: [Plane's chat composer and suggestions](https://mobbin.com/screens/836a4507-d69f-4bdd-9f02-565c2cec0584?utm_source=chatgpt&utm_medium=ai-assistant&utm_source_platform=mcp) and [Asana's grouped inbox with items requiring action first](https://mobbin.com/screens/ce717ee0-8445-49d2-9dda-227a396cef9a?utm_source=chatgpt&utm_medium=ai-assistant&utm_source_platform=mcp). Those references informed structure; their branding and screenshots are not included in the application.
 
 ## What is implemented

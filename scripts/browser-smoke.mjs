@@ -9,10 +9,11 @@ import { createApp } from '../src/server.mjs';
 const dataDir = await mkdtemp(join(tmpdir(), 'tonk-browser-test-'));
 const output = new URL('../test-results/', import.meta.url);
 await mkdir(output, { recursive: true });
+const completedReply = 'Created plan.md and checked that it exists.\n\n**Packing note**\n```text\nPack light.\n```';
 const model = async ({ messages }) => {
   const prompt = messages.findLast(m => m.role === 'user')?.content || '';
   const latest = messages.at(-1);
-  if (latest.role === 'tool') return { text: 'Created plan.md and checked that it exists.', toolCalls: [] };
+  if (latest.role === 'tool') return { text: completedReply, toolCalls: [] };
   if (prompt === 'Saturday') return { text: 'Saturday works. Your answer resumed the original task.', toolCalls: [] };
   if (prompt.includes('Ask me')) return { text: '', toolCalls: [{ id: 'question-fixture', name: 'bash', arguments: { command: "tonk ask 'Which day works?'" } }] };
   return { text: '', toolCalls: [{ id: 'work-fixture', name: 'bash', arguments: { command: "printf '# A small plan\\nPack light.\\n' > plan.md\ntonk memory write --title 'Packing preference' --content 'Travel light' --tags travel\ntonk verify 'test -s plan.md'" } }] };
@@ -40,6 +41,9 @@ let browser;
 try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.TONK_CHROMIUM_PATH || undefined });
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: app.url });
+  const modifier = process.platform === 'darwin' ? 'Meta' : 'Control';
+  const clipboardText = () => page.evaluate(async () => (await navigator.clipboard.readText()).replace(/\r\n/g, '\n'));
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   await page.goto(app.url);
@@ -51,11 +55,59 @@ try {
   await page.fill('#base-url-input', 'http://localhost:9999/v1');
   await page.click('#save-settings');
   await page.locator('#settings-dialog').waitFor({ state: 'hidden' });
+
+  // Use the real clipboard and native editing shortcuts, not a mocked paste handler.
+  const pastedDraft = 'A copied line\n**Keep markdown**\nSecond line — café';
+  await page.evaluate(value => navigator.clipboard.writeText(value), pastedDraft);
+  await page.click('#message-input');
+  await page.keyboard.press(`${modifier}+V`);
+  assert.equal(await page.inputValue('#message-input'), pastedDraft);
+  await page.keyboard.press(`${modifier}+A`);
+  await page.keyboard.press(`${modifier}+C`);
+  assert.equal(await clipboardText(), pastedDraft);
+  await page.keyboard.press(`${modifier}+X`);
+  assert.equal(await page.inputValue('#message-input'), '');
+  await page.keyboard.press(`${modifier}+V`);
+  assert.equal(await page.inputValue('#message-input'), pastedDraft);
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('Meta+Backspace');
+  assert.equal(await page.inputValue('#message-input'), '', 'Command+Backspace clears the entire multiline draft');
+  await page.keyboard.press(`${modifier}+Z`);
+  assert.equal(await page.inputValue('#message-input'), pastedDraft, 'Clear draft must retain native Undo');
+
   await page.fill('#message-input', 'Make a tiny packing plan');
   await page.click('#send-button');
   await page.locator('#chat-messages').getByText('Created plan.md and checked that it exists.', { exact: true }).waitFor();
   assert.equal(app.engine.store.list('tasks').length, 1);
   assert.equal(app.engine.store.list('tasks')[0].verification, 'check_passed');
+
+  const assistantMessage = page.locator('#chat-messages .message.assistant').first();
+  await assistantMessage.getByRole('button', { name: 'Copy message', exact: true }).click();
+  await page.getByText('Message copied.', { exact: true }).waitFor();
+  assert.equal(await clipboardText(), completedReply, 'Copy keeps the original Markdown and line breaks');
+  const selectedMessage = await assistantMessage.elementHandle();
+  await assistantMessage.locator('.message-body p').first().click();
+  const selectedText = await selectedMessage.evaluate(element => {
+    const paragraph = element.querySelector('.message-body p');
+    const range = document.createRange(); range.selectNodeContents(paragraph);
+    const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
+    return selection.toString();
+  });
+  // Deliberate server fixture changes exercise actual SSE/rendering while text is selected.
+  const initialTask = app.engine.store.list('tasks')[0];
+  app.engine.store.patch('tasks', initialTask.id, { status: 'running' }); app.engine.emit('change');
+  await page.locator('#chat-messages .working-line').waitFor();
+  assert.equal(await selectedMessage.evaluate(element => element.isConnected), true, 'Task updates must keep the selected message node');
+  assert.equal(await page.evaluate(() => getSelection().toString()), selectedText);
+  app.engine.store.message(initialTask.conversationId, 'assistant', 'QA fixture: an additional message arrived.'); app.engine.emit('change');
+  await page.getByText('QA fixture: an additional message arrived.', { exact: true }).waitFor();
+  assert.equal(await selectedMessage.evaluate(element => element.isConnected), true, 'Appending messages must preserve earlier nodes');
+  assert.equal(await page.evaluate(() => getSelection().toString()), selectedText);
+  await page.keyboard.press(`${modifier}+C`);
+  assert.equal(await clipboardText(), selectedText, 'Selected text remains copyable after live updates');
+  app.engine.store.patch('tasks', initialTask.id, { status: 'completed' }); app.engine.emit('change');
+  await page.locator('#chat-messages .working-line').waitFor({ state: 'hidden' });
+
   await page.click('[data-view="memory"]');
   await page.getByText('Packing preference', { exact: true }).waitFor();
   await page.click('#add-memory');
@@ -88,6 +140,12 @@ try {
   await secondConversation.click();
   assert.equal(await page.inputValue('#message-input'), 'Unsent second draft');
   assert.equal(await page.inputValue('#schedule-input'), '');
+  await page.click('#message-input');
+  await page.keyboard.press('Meta+Backspace');
+  await firstConversation.click();
+  assert.equal(await page.inputValue('#message-input'), 'Unsent packing note');
+  await secondConversation.click();
+  assert.equal(await page.inputValue('#message-input'), '', 'A cleared draft must stay empty after changing conversations');
   await firstConversation.click();
   await page.fill('#message-input', '');
   await page.click('#clear-schedule');
@@ -122,5 +180,5 @@ try {
   await page.click('[data-view="tasks"]');
   await page.getByRole('heading', { name: 'Work', exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('PASS: desktop/mobile chat, settings, real Bash + Git + verification, memory search/create, history, isolated drafts and schedules, new-task reply escape, question reply, no JS errors.');
+  console.log('PASS: desktop/mobile chat, native clipboard and Undo, Command+Backspace clear, message copying and selection through live updates, settings, real Bash + Git + verification, memory search/create, history, isolated drafts and schedules, new-task reply escape, question reply, no JS errors.');
 } finally { await browser?.close(); await app.close(); await rm(dataDir, { recursive: true, force: true }); }
