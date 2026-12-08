@@ -5,60 +5,90 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#202520">
   <meta name="description" content="tonk — your personal agent, with memory and follow-through.">
-  <title>tonk · A little tank, a lot of follow-through</title>
+  <title>tonk · Your personal agent</title>
   <link rel="icon" href="/tank.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <div id="app" class="app-shell">
-    <aside class="sidebar" aria-label="Workspace navigation">
-      <a class="brand" href="#chat" aria-label="tonk home"><img src="/tank.svg" alt="" width="42" height="34"><span>tonk<span class="brand-period">.</span></span></a>
-      <button class="new-chat" id="new-chat"><span data-icon="plus"></span> New conversation <kbd>⌘ K</kbd></button>
+  <a class="skip-link" href="#message-input">Skip to composer</a>
+  <div id="app" class="app-shell activity-hidden">
+    <aside class="sidebar" id="workspace-sidebar" aria-label="Workspace navigation">
+      <div class="sidebar-brand-row">
+        <a class="brand" href="#chat" aria-label="tonk home"><img src="/tank.svg" alt="" width="42" height="34"><span>tonk<span class="brand-period">.</span></span></a>
+        <button class="icon-button sidebar-close" id="close-sidebar" aria-label="Close navigation"><span data-icon="close"></span></button>
+      </div>
+      <button class="new-chat" id="new-chat"><span data-icon="plus"></span><span>New conversation</span><kbd id="new-chat-shortcut">⌘ K</kbd></button>
       <nav class="navigation" aria-label="Main navigation">
         <button class="nav-item selected" data-view="chat"><span data-icon="chat"></span><span>Chat</span></button>
-        <button class="nav-item" data-view="tasks"><span data-icon="tasks"></span><span>Tasks</span><span class="nav-count" id="task-count">0</span></button>
-        <button class="nav-item" data-view="memory"><span data-icon="memory"></span><span>Memory</span><span class="nav-count" id="memory-count">0</span></button>
+        <button class="nav-item" data-view="tasks"><span data-icon="tasks"></span><span>Work</span><span class="nav-count hidden" id="task-count">0</span></button>
+        <button class="nav-item" data-view="memory"><span data-icon="memory"></span><span>Memory</span><span class="nav-count hidden" id="memory-count">0</span></button>
         <button class="nav-item" data-view="history"><span data-icon="history"></span><span>History</span></button>
       </nav>
-      <div class="sidebar-section-label">CONVERSATIONS</div>
-      <div id="conversation-list" class="conversation-list"><p class="sidebar-empty">A fresh start. Make it a good one.</p></div>
+      <div class="sidebar-section-label">Recent conversations</div>
+      <div id="conversation-list" class="conversation-list"></div>
       <div class="sidebar-footer">
-        <div class="runtime-card"><div class="runtime-heading"><span class="status-light" id="connection-dot"></span><span id="connection-label">Connecting…</span><span class="runtime-tag">LOCAL</span></div><p>Small footprint. Long memory.</p></div>
-        <button class="workspace-button" id="open-settings"><span class="workspace-avatar">t.</span><span><strong>Your workspace</strong><small>Settings & connections</small></span><span data-icon="settings"></span></button>
+        <div class="runtime-heading"><span class="status-light" id="connection-dot"></span><span id="connection-label">Connecting…</span><span class="runtime-tag">LOCAL</span></div>
+        <button class="workspace-button" id="open-settings"><span class="workspace-avatar">t.</span><span><strong>Your workspace</strong><small id="workspace-model-status">Connect a model</small></span><span data-icon="settings"></span></button>
       </div>
     </aside>
-    <div class="sidebar-scrim" id="sidebar-scrim"></div>
+    <div class="sidebar-scrim" id="sidebar-scrim" aria-hidden="true"></div>
     <main class="main-panel">
-      <header class="topbar"><div class="breadcrumb"><button class="icon-button mobile-menu" id="mobile-menu" aria-label="Open navigation"><span data-icon="menu"></span></button><span class="workspace-name">Your workspace</span><span class="breadcrumb-slash">/</span><strong id="page-label">Chat</strong></div><div class="topbar-actions"><span class="workers-pill" id="workers-pill"><span data-icon="spark"></span><span>Ready when you are</span></span><button class="icon-button" id="toggle-activity" aria-label="Toggle activity panel" title="Show activity"><span data-icon="panel"></span></button></div></header>
+      <header class="topbar">
+        <div class="breadcrumb"><button class="icon-button mobile-menu" id="mobile-menu" aria-label="Open navigation" aria-controls="workspace-sidebar" aria-expanded="false"><span data-icon="menu"></span></button><span class="workspace-name">Personal workspace</span><span class="breadcrumb-slash">/</span><strong id="page-label">Chat</strong></div>
+        <div class="topbar-actions">
+          <button class="attention-button hidden" id="needs-you-button"><span class="attention-dot"></span><span id="needs-you-label">Needs you</span></button>
+          <span class="workers-pill hidden" id="workers-pill"><span class="working-indicator"></span><span id="workers-label">Working</span></span>
+          <button class="icon-button" id="toggle-activity" aria-label="Show conversation activity" aria-controls="activity-panel" aria-expanded="false" title="Conversation activity"><span data-icon="panel"></span></button>
+        </div>
+      </header>
       <div id="offline-banner" class="offline-banner hidden" role="status">Connection interrupted. Your work is saved; reconnecting…</div>
       <div id="main-content" class="main-content">
         <section id="chat-view" class="view chat-layout" aria-label="Chat">
-          <div class="chat-column">
+          <div class="chat-column is-empty" id="chat-column">
             <div class="chat-scroll" id="chat-scroll"><div id="chat-messages" class="chat-messages"></div></div>
             <div class="composer-wrap">
-              <div id="model-notice" class="model-notice hidden"><span data-icon="plug"></span><span>Give tonk a brain to get started.</span><button id="connect-model">Connect a model</button></div>
               <form class="composer" id="chat-form">
                 <div id="reply-context" class="reply-context hidden"><div><strong>Answering tonk’s question</strong><span id="reply-question"></span></div><button type="button" id="clear-reply">New task</button></div>
                 <label class="sr-only" for="message-input">Message tonk</label>
                 <textarea id="message-input" placeholder="Tell tonk what you need…" rows="2" maxlength="30000"></textarea>
                 <div id="schedule-field" class="schedule-field hidden"><label for="schedule-input">Start at</label><input type="datetime-local" id="schedule-input"><button type="button" class="icon-button" id="clear-schedule" aria-label="Remove schedule"><span data-icon="close"></span></button></div>
-                <div class="composer-actions"><div class="composer-tools"><button type="button" class="composer-tool" id="schedule-button" title="Schedule this task"><span data-icon="clock"></span><span>Later</span></button><span class="composer-separator"></span><span id="model-label" class="model-label">No model connected</span></div><button type="submit" class="send-button" id="send-button" aria-label="Send message"><span>Send</span><span data-icon="send"></span></button></div>
+                <div class="composer-actions"><div class="composer-tools"><button type="button" class="composer-tool" id="schedule-button" title="Schedule this task"><span data-icon="clock"></span><span>Schedule</span></button><span class="composer-separator"></span><button type="button" id="model-label" class="model-label" title="Model settings">No model connected</button></div><button type="submit" class="send-button" id="send-button" aria-label="Send message"><span data-icon="arrow-up"></span></button></div>
+                <div id="model-notice" class="model-notice hidden"><span class="setup-dot"></span><span>Connect a model to start working together.</span><button type="button" id="connect-model">Connect model<span data-icon="arrow-right"></span></button></div>
               </form>
-              <p class="composer-footnote"><span>Enter to send · Shift + Enter for a new line</span><span>Made to follow through.</span></p>
+              <div id="chat-starters" class="starter-grid"></div>
+              <p class="composer-footnote"><span>Enter to send<span class="footnote-divider">·</span>Shift + Enter for a new line</span></p>
             </div>
           </div>
-          <aside class="activity-panel" id="activity-panel" aria-label="Current work"><div class="activity-heading"><h2>In the works</h2><span class="activity-count" id="activity-count">0</span></div><p class="panel-intro">Keep talking. I’ll keep working.</p><div id="activity-tasks"></div><div class="activity-bottom"><span data-icon="branch"></span><p>Independent workers.<br>One shared memory.</p></div></aside>
+          <div class="activity-scrim" id="activity-scrim" aria-hidden="true"></div>
+          <aside class="activity-panel" id="activity-panel" aria-label="Conversation activity">
+            <div class="activity-heading"><div><h2>This conversation</h2><span class="activity-subtitle" id="activity-subtitle">Activity</span></div><button class="icon-button" id="close-activity" aria-label="Close activity"><span data-icon="close"></span></button></div>
+            <div id="activity-tasks"></div>
+            <button class="activity-all" id="view-all-work">View all work<span data-icon="arrow-right"></span></button>
+          </aside>
         </section>
-        <section id="tasks-view" class="view collection-view hidden" aria-label="Tasks"><div class="view-heading"><div><p class="eyebrow">FOLLOW-THROUGH</p><h1>The work keeps moving.</h1><p>Every task, question, and outcome in one place.</p></div><button class="secondary-button" id="new-task"><span data-icon="plus"></span>New task</button></div><div class="filter-tabs" id="task-filters"><button class="filter-tab active" data-filter="all">All tasks</button><button class="filter-tab" data-filter="active">In progress</button><button class="filter-tab" data-filter="waiting">Needs you</button><button class="filter-tab" data-filter="completed">Completed</button></div><div id="all-tasks" class="all-tasks"></div></section>
-        <section id="memory-view" class="view collection-view hidden" aria-label="Memory"><div class="view-heading"><div><p class="eyebrow">THE THINGS THAT MATTER</p><h1>A little more you, every day.</h1><p>Useful context, saved for when it’s needed.</p></div><button class="secondary-button" id="add-memory"><span data-icon="plus"></span>Add memory</button></div><div class="search-field"><span data-icon="search"></span><label class="sr-only" for="memory-search">Search memory</label><input id="memory-search" placeholder="Find a preference, fact, or useful detail…" type="search"></div><div id="memory-list" class="memory-grid"></div></section>
-        <section id="history-view" class="view collection-view hidden" aria-label="History"><div class="view-heading"><div><p class="eyebrow">A TRACE YOU CAN TRUST</p><h1>A record of the work.</h1><p>Task events and Git snapshots, as they happened.</p></div><button class="secondary-button" id="refresh-history"><span data-icon="refresh"></span>Refresh</button></div><div class="history-layout"><div><h2 class="section-title">Activity</h2><div id="event-list" class="event-list"></div></div><div class="snapshot-section"><h2 class="section-title">Snapshots</h2><p class="section-description">Memory and command records, preserved in Git.</p><div id="snapshot-list"></div></div></div></section>
+        <section id="tasks-view" class="view collection-view hidden" aria-label="Work">
+          <div class="collection-inner"><div class="view-heading"><div><h1>Work</h1><p id="work-description">A clear view of what’s moving, and what needs you.</p></div><button class="secondary-button" id="new-task"><span data-icon="plus"></span>New task</button></div>
+          <div class="filter-tabs" id="task-filters" aria-label="Filter work"><button class="filter-tab active" data-filter="all" aria-pressed="true">All work</button><button class="filter-tab" data-filter="waiting" aria-pressed="false">Needs you<span id="needs-you-count" class="filter-count hidden"></span></button><button class="filter-tab" data-filter="active" aria-pressed="false">In progress</button><button class="filter-tab" data-filter="completed" aria-pressed="false">Completed</button></div><div id="all-tasks" class="all-tasks"></div></div>
+        </section>
+        <section id="memory-view" class="view collection-view hidden" aria-label="Memory">
+          <div class="collection-inner"><div class="view-heading"><div><h1>Memory</h1><p>What tonk knows about you. Yours to shape.</p></div><button class="secondary-button" id="add-memory"><span data-icon="plus"></span>Add memory</button></div><div class="search-field"><span data-icon="search"></span><label class="sr-only" for="memory-search">Search memory</label><input id="memory-search" placeholder="Search memories…" type="search"></div><div id="memory-list" class="memory-grid"></div></div>
+        </section>
+        <section id="history-view" class="view collection-view hidden" aria-label="History">
+          <div class="collection-inner"><div class="view-heading"><div><h1>History</h1><p>Every step, saved as it happened.</p></div><button class="secondary-button" id="refresh-history"><span data-icon="refresh"></span>Refresh</button></div><div class="history-layout"><div><h2 class="section-title">Activity</h2><div id="event-list" class="event-list"></div></div><div class="snapshot-section"><h2 class="section-title">Git snapshots</h2><div id="snapshot-list"></div></div></div></div>
+        </section>
       </div>
     </main>
   </div>
-  <dialog id="settings-dialog" class="modal settings-modal"><form id="settings-form"><div class="modal-heading"><div><p class="eyebrow">THE ENGINE ROOM</p><h2>Make tonk yours.</h2></div><button type="button" class="icon-button" data-close="settings-dialog" aria-label="Close settings"><span data-icon="close"></span></button></div><p class="modal-description">History is saved locally. Relevant context is sent to your model provider.</p><div class="form-section"><h3>Model connection</h3><div class="form-row"><label>Provider<select id="provider-input" name="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="compatible">OpenAI-compatible</option></select></label><label>Model<input id="model-input" name="model" placeholder="Model ID" required autocomplete="off"></label></div><label>API key <span id="key-status" class="field-note"></span><input id="api-key-input" name="apiKey" type="password" placeholder="Paste your API key" autocomplete="off"></label><label id="base-url-label">API base URL<input id="base-url-input" name="baseUrl" placeholder="https://api.openai.com/v1" type="url"><span class="field-help">For a compatible provider, use its API endpoint.</span></label></div><div class="form-section"><h3>How work runs</h3><div class="form-row"><label>Execution backend<select id="backend-input" name="backend"><option value="native">Local Bash</option><option value="unkernel">Unkernel · WebAssembly</option></select></label><label>Parallel workers<input id="workers-input" name="maxWorkers" type="number" min="1" max="8" value="3" required></label></div><div class="settings-note"><span data-icon="terminal"></span><p id="backend-note">Local Bash runs commands with your user’s access. Use a dedicated workspace for your agent.</p></div><div class="capability-list" id="capability-list"></div></div><p class="settings-save-note">Keys are stored by the local service and never added to memory or Git snapshots.</p><div class="modal-footer"><span id="settings-error" class="form-error" role="alert"></span><button type="button" class="text-button" data-close="settings-dialog">Cancel</button><button type="submit" class="primary-button" id="save-settings">Save settings</button></div></form></dialog>
-  <dialog id="memory-dialog" class="modal"><form id="memory-form"><div class="modal-heading"><div><p class="eyebrow">GOOD TO REMEMBER</p><h2 id="memory-dialog-title">Add a little context.</h2></div><button type="button" class="icon-button" data-close="memory-dialog" aria-label="Close memory editor"><span data-icon="close"></span></button></div><input type="hidden" id="memory-id"><label>Title<input id="memory-title" required maxlength="200" placeholder="For example, how I like to work"></label><label>What should tonk remember?<textarea id="memory-content" rows="6" required maxlength="30000" placeholder="The details that make a difference…"></textarea></label><label>Tags <span class="field-note">Optional, separated by commas</span><input id="memory-tags" placeholder="work, preferences"></label><div class="modal-footer"><span id="memory-error" class="form-error" role="alert"></span><button type="button" class="text-button" data-close="memory-dialog">Cancel</button><button type="submit" class="primary-button">Save memory</button></div></form></dialog>
-  <dialog id="task-dialog" class="modal task-modal"><div class="modal-heading"><div><p class="eyebrow">UNDER THE HOOD</p><h2 id="task-dialog-title">Task details</h2></div><button type="button" class="icon-button" data-close="task-dialog" aria-label="Close task details"><span data-icon="close"></span></button></div><div id="task-detail-content"></div></dialog>
+  <dialog id="settings-dialog" class="modal settings-modal" aria-labelledby="settings-title">
+    <form id="settings-form"><div class="modal-heading"><div><h2 id="settings-title">Your workspace</h2><p class="modal-description">Choose a model. Make yourself at home.</p></div><button type="button" class="icon-button" data-close="settings-dialog" aria-label="Close settings"><span data-icon="close"></span></button></div>
+      <div class="form-section"><h3>Model connection</h3><div class="form-row"><label>Provider<select id="provider-input" name="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="compatible">OpenAI-compatible</option></select></label><label>Model<input id="model-input" name="model" placeholder="Model ID" required autocomplete="off"></label></div><label>API key <span id="key-status" class="field-note"></span><input id="api-key-input" name="apiKey" type="password" placeholder="Paste your API key" autocomplete="off"></label><label id="base-url-label">API base URL<input id="base-url-input" name="baseUrl" placeholder="https://api.openai.com/v1" type="url"><span class="field-help">For a compatible provider, use its API endpoint.</span></label></div>
+      <div class="form-section"><h3>How work runs</h3><div class="form-row"><label>Execution backend<select id="backend-input" name="backend"><option value="native">Local Bash</option><option value="unkernel">Unkernel · WebAssembly</option></select></label><label>Parallel workers<input id="workers-input" name="maxWorkers" type="number" min="1" max="8" value="3" required></label></div><div class="settings-note"><span data-icon="terminal"></span><p id="backend-note">Local Bash runs commands with your user’s access. Use a dedicated workspace for your agent.</p></div><div class="capability-list" id="capability-list"></div></div>
+      <p class="settings-save-note">History stays on this device. Relevant context is sent to your model provider. API keys are kept out of memory and Git snapshots.</p><div class="modal-footer"><span id="settings-error" class="form-error" role="alert"></span><button type="button" class="text-button" data-close="settings-dialog">Cancel</button><button type="submit" class="primary-button" id="save-settings">Save settings</button></div>
+    </form>
+  </dialog>
+  <dialog id="memory-dialog" class="modal" aria-labelledby="memory-dialog-title"><form id="memory-form"><div class="modal-heading"><h2 id="memory-dialog-title">Add a memory</h2><button type="button" class="icon-button" data-close="memory-dialog" aria-label="Close memory editor"><span data-icon="close"></span></button></div><input type="hidden" id="memory-id"><label>Title<input id="memory-title" required maxlength="200" placeholder="For example, how I like to work"></label><label>What should tonk remember?<textarea id="memory-content" rows="6" required maxlength="30000" placeholder="Preferences, useful context, or details to keep in mind…"></textarea></label><label>Tags <span class="field-note">Optional, separated by commas</span><input id="memory-tags" placeholder="work, preferences"></label><div class="modal-footer"><span id="memory-error" class="form-error" role="alert"></span><button type="button" class="text-button" data-close="memory-dialog">Cancel</button><button type="submit" class="primary-button">Save memory</button></div></form></dialog>
+  <dialog id="task-dialog" class="modal task-modal" aria-labelledby="task-dialog-title"><div class="modal-heading"><div><p class="eyebrow">Task details</p><h2 id="task-dialog-title">Loading task…</h2></div><button type="button" class="icon-button" data-close="task-dialog" aria-label="Close task details"><span data-icon="close"></span></button></div><div id="task-detail-content"></div></dialog>
   <div id="toast-region" class="toast-region" aria-live="polite"></div>
 </body>
 </html>

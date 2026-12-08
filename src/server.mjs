@@ -69,12 +69,13 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
       if (memory && method === 'DELETE' && !memory[2]) { const result = engine.store.removeMemory(memory[1]); engine.emit('change'); return json(res, { ok: true, ...result }); }
       if (memory && method === 'GET') return json(res, memory[2] ? engine.store.history(memory[1]) : engine.store.get('memories', memory[1]));
       if (path === '/api/history' && method === 'GET') return json(res, { snapshots: engine.store.history().map(({ revision, title, createdAt }) => ({ hash: revision, message: title, createdAt })) });
-      const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)(?:\/(reply|cancel|resume|files))?$/);
+      const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)(?:\/(reply|cancel|resume|files|browser))?$/);
       if (taskRoute) {
         const [, taskId, action] = taskRoute, task = engine.store.get('tasks', taskId);
         if (!task) return json(res, { error: 'Task not found' }, 404);
         if (method === 'GET' && !action) return json(res, { task: engine.publicTask(task), commands: engine.store.list('commands', c => c.taskId === taskId), events: engine.store.list('events', e => e.taskId === taskId), files: await filesIn(join(engine.store.dataDir, 'workspaces', taskId)) });
         if (method === 'POST') {
+          if (action === 'browser') return json(res, await engine.browserWindow(taskId, (await body(req)).action));
           if (action === 'reply') engine.reply(taskId, (await body(req)).content);
           else if (action === 'cancel') engine.cancel(taskId);
           else if (action === 'resume') engine.resume(taskId);

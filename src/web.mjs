@@ -2,15 +2,17 @@ import { createRequire } from 'node:module';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
 
 const require = createRequire(import.meta.url);
 const decode = value => value.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
 const plain = html => decode(html.replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '').replace(/<[^>]+>/g, ' ')).replace(/[ \t]+/g, ' ').replace(/\n\s*\n/g, '\n').trim();
 function webURL(input) { const url = new URL(input); if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('Use an http(s) URL without credentials'); return url.href; }
 
-export class WebTools {
-  constructor({ dataDir, fetchImpl = fetch }) { this.dataDir = dataDir; this.fetch = fetchImpl; this.sessions = new Map(); }
-  available() { try { const { chromium } = require('playwright'); return existsSync(process.env.TONK_CHROMIUM_PATH || chromium.executablePath()); } catch { return false; } }
+export class WebTools extends EventEmitter {
+  constructor({ dataDir, fetchImpl = fetch, chromium, visible = process.env.TONK_BROWSER_VISIBLE === '1' }) { super(); this.dataDir = dataDir; this.fetch = fetchImpl; this.chromium = chromium; this.visible = visible; this.sessions = new Map(); this.liveSessions = new Map(); }
+  available() { try { const chromium = this.chromium || require('playwright').chromium; return !!this.chromium || existsSync(process.env.TONK_CHROMIUM_PATH || chromium.executablePath()); } catch { return false; } }
+  state(taskId) { const session = this.liveSessions.get(taskId); return session?.active ? { active: true, mode: session.headless ? 'headless' : 'window', controls: !session.headless } : null; }
   async read(url, signal) {
     const response = await this.fetch(webURL(url), { headers: { 'User-Agent': 'Tonk/0.1 (+local personal assistant)' }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000) });
     if (!response.ok) throw new Error(`Website returned HTTP ${response.status}`);
@@ -41,16 +43,65 @@ export class WebTools {
     if (this.sessions.has(taskId)) return this.sessions.get(taskId);
     if (!this.available()) throw new Error('Browser support is not installed. Run npm install, then npx playwright install chromium.');
     const promise = (async () => {
-      const { chromium } = await import('playwright');
+      const chromium = this.chromium || (await import('playwright')).chromium;
       const dir = join(this.dataDir, 'browser', taskId); await mkdir(dir, { recursive: true, mode: 0o700 });
       const executablePath = process.env.TONK_CHROMIUM_PATH || undefined;
       let context;
-      try { context = await chromium.launchPersistentContext(dir, { headless: process.env.TONK_BROWSER_VISIBLE !== '1', executablePath, viewport: { width: 1280, height: 900 } }); }
+      try { context = await chromium.launchPersistentContext(dir, { headless: !this.visible, executablePath, viewport: { width: 1280, height: 900 } }); }
       catch { throw new Error('Chromium could not start. Run npx playwright install chromium, or set TONK_CHROMIUM_PATH to your browser executable.'); }
-      const page = context.pages()[0] || await context.newPage(); page.setDefaultTimeout(15000);
-      return { context, page, dir };
+      try {
+        // Cancellation may arrive while Chromium is starting. Never publish that window as live.
+        if (this.sessions.get(taskId) !== promise) throw new Error('Browser session was closed.');
+        const page = context.pages()[0] || await context.newPage();
+        if (this.sessions.get(taskId) !== promise || context.isClosed?.() || page.isClosed()) throw new Error('Browser session was closed.');
+        page.setDefaultTimeout(15000);
+        const session = { context, page, dir, headless: !this.visible, active: true };
+        context.on('close', () => {
+          session.active = false;
+          if (this.sessions.get(taskId) === promise) this.sessions.delete(taskId);
+          if (this.liveSessions.get(taskId) === session) this.liveSessions.delete(taskId);
+          this.emit('change', taskId);
+        });
+        this.liveSessions.set(taskId, session); this.emit('change', taskId);
+        return session;
+      } catch (error) {
+        // A launched context still needs cleanup when creating or initializing its page fails.
+        await context.close().catch(() => {});
+        throw error;
+      }
     })();
-    this.sessions.set(taskId, promise); promise.catch(() => this.sessions.delete(taskId)); return promise;
+    this.sessions.set(taskId, promise); promise.catch(() => { if (this.sessions.get(taskId) === promise) this.sessions.delete(taskId); }); return promise;
+  }
+  async controlWindow(taskId, action) {
+    if (!['show', 'minimize'].includes(action)) throw new Error('Choose show or minimize for the browser window.');
+    const session = this.liveSessions.get(taskId);
+    if (!session?.active) throw new Error('This task has no open browser window.');
+    if (session.headless) throw new Error('This browser is headless. Restart tonk with TONK_BROWSER_VISIBLE=1 to use a desktop window.');
+    // Serialize UI requests without stopping the task or replacing its browser profile.
+    const operation = (session.windowQueue || Promise.resolve()).catch(() => {}).then(async () => {
+      if (!session.active || this.liveSessions.get(taskId) !== session) throw new Error('This browser window has closed.');
+      const page = !session.page.isClosed() ? session.page : session.context.pages().find(page => !page.isClosed());
+      if (!page) throw new Error('This browser window has closed.');
+      const client = await session.context.newCDPSession(page);
+      try {
+        const { windowId, bounds } = await client.send('Browser.getWindowForTarget');
+        if (action === 'minimize') {
+          if (bounds.windowState !== 'minimized') {
+            session.restoreWindowState = bounds.windowState || 'normal';
+            if (bounds.windowState === 'fullscreen') await client.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+            await client.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+          }
+        } else {
+          if (bounds.windowState === 'minimized') await client.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+          if (bounds.windowState === 'minimized' && ['maximized', 'fullscreen'].includes(session.restoreWindowState)) await client.send('Browser.setWindowBounds', { windowId, bounds: { windowState: session.restoreWindowState } });
+          await page.bringToFront();
+        }
+        this.emit('change', taskId);
+        return this.state(taskId);
+      } finally { await client.detach().catch(() => {}); }
+    });
+    session.windowQueue = operation;
+    return operation;
   }
   async snapshot(session) {
     const { page, dir } = session;
@@ -77,9 +128,9 @@ export class WebTools {
     else if (action === 'type') await ref(rest[0]).fill(rest.slice(1).join(' '));
     else if (action === 'press') await page.keyboard.press(rest.join(' '));
     else if (!['snapshot', 'screenshot'].includes(action)) throw new Error('Use tonk browser open URL|snapshot|click REF|type REF TEXT|press KEY|screenshot');
-    return await this.snapshot(session);
+    return { ...await this.snapshot(session), browser: this.state(taskId) };
     } finally { signal?.removeEventListener('abort', abort); }
   }
-  async releaseTask(taskId) { const promise = this.sessions.get(taskId); this.sessions.delete(taskId); if (promise) { const session = await promise.catch(() => null); await session?.context.close(); } }
+  async releaseTask(taskId) { const promise = this.sessions.get(taskId), live = this.liveSessions.get(taskId); this.sessions.delete(taskId); this.liveSessions.delete(taskId); if (live) live.active = false; if (promise || live) this.emit('change', taskId); if (promise) { const session = await promise.catch(() => null); await session?.context.close(); } }
   async close() { await Promise.allSettled([...this.sessions.keys()].map(id => this.releaseTask(id))); }
 }

@@ -18,6 +18,23 @@ const model = async ({ messages }) => {
   return { text: '', toolCalls: [{ id: 'work-fixture', name: 'bash', arguments: { command: "printf '# A small plan\\nPack light.\\n' > plan.md\ntonk memory write --title 'Packing preference' --content 'Travel light' --tags travel\ntonk verify 'test -s plan.md'" } }] };
 };
 const app = await createApp({ dataDir, port: 0, model });
+function waitForTask(predicate) {
+  return new Promise((resolve, reject) => {
+    const inspect = () => {
+      const task = app.engine.store.list('tasks').find(predicate);
+      if (!task) return;
+      clearTimeout(timer);
+      app.engine.off('change', inspect);
+      resolve(task);
+    };
+    const timer = setTimeout(() => {
+      app.engine.off('change', inspect);
+      reject(new Error('Timed out waiting for the expected task state'));
+    }, 15000);
+    app.engine.on('change', inspect);
+    inspect();
+  });
+}
 const errors = [];
 let browser;
 try {
@@ -51,19 +68,59 @@ try {
   await page.click('[data-view="history"]');
   await page.locator('#snapshot-list .snapshot-card, #snapshot-list .snapshot-item').first().waitFor();
   await page.click('[data-view="chat"]');
+
+  // Drafts and schedules must stay attached to their conversation.
+  await page.fill('#message-input', 'Unsent packing note');
+  await page.click('#schedule-button');
+  const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  const scheduled = new Date(+tomorrow - tomorrow.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  await page.fill('#schedule-input', scheduled);
+  await page.click('#new-chat');
+  await page.locator('#conversation-list .conversation-item.active').filter({ hasText: 'New conversation' }).waitFor();
+  assert.equal(await page.inputValue('#message-input'), '', 'A new conversation must start with its own empty draft');
+  assert.equal(await page.inputValue('#schedule-input'), '', 'A new conversation must not inherit another conversation’s schedule');
+  await page.fill('#message-input', 'Unsent second draft');
+  const firstConversation = page.locator('#conversation-list .conversation-item').filter({ hasText: 'Make a tiny packing plan' });
+  const secondConversation = page.locator('#conversation-list .conversation-item').filter({ hasText: 'New conversation' });
+  await firstConversation.click();
+  assert.equal(await page.inputValue('#message-input'), 'Unsent packing note');
+  assert.equal(await page.inputValue('#schedule-input'), scheduled);
+  await secondConversation.click();
+  assert.equal(await page.inputValue('#message-input'), 'Unsent second draft');
+  assert.equal(await page.inputValue('#schedule-input'), '');
+  await firstConversation.click();
+  await page.fill('#message-input', '');
+  await page.click('#clear-schedule');
+
   await page.fill('#message-input', 'Ask me which day works');
   await page.click('#send-button');
+  await page.locator('#reply-context').waitFor({ state: 'visible' });
+  const questionTask = app.engine.store.list('tasks').find(task => task.prompt === 'Ask me which day works');
+
+  // Choosing New task must not submit the new request as an answer.
+  await page.click('[data-view="tasks"]');
+  await page.click('#new-task');
+  await page.locator('#reply-context').waitFor({ state: 'hidden' });
+  await page.fill('#message-input', 'Make a separate packing checklist');
+  await page.click('#send-button');
+  await waitForTask(task => task.prompt === 'Make a separate packing checklist' && task.status === 'completed');
+  assert.equal(app.engine.store.list('tasks').length, 3, 'New task must create another task even while a question is pending');
+  assert.equal(app.engine.store.get('tasks', questionTask.id).status, 'waiting', 'New task must leave the earlier question unanswered');
+  await page.locator('#chat-messages .message-reply').click();
   await page.locator('#reply-context').waitFor({ state: 'visible' });
   await page.fill('#message-input', 'Saturday');
   await page.click('#send-button');
   await page.locator('#chat-messages').getByText('Saturday works. Your answer resumed the original task.', { exact: true }).waitFor();
-  assert.equal(app.engine.store.list('tasks').length, 2, 'A reply must resume the same task');
+  await page.locator('#send-button:not([disabled])').waitFor();
+  assert.equal(await page.inputValue('#message-input'), '', 'A successful answer must clear its unchanged composer draft');
+  assert.equal(app.engine.store.list('tasks').length, 3, 'A reply must resume the same task');
+  assert.equal(app.engine.store.get('tasks', questionTask.id).status, 'completed');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: new URL('mobile.png', output).pathname, fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'Mobile viewport should not overflow');
   await page.click('#mobile-menu');
   await page.click('[data-view="tasks"]');
-  await page.getByRole('heading', { name: 'The work keeps moving.' }).waitFor();
+  await page.getByRole('heading', { name: 'Work', exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('PASS: desktop/mobile chat, settings, real Bash + Git + verification, memory search/create, history, question reply, no JS errors.');
+  console.log('PASS: desktop/mobile chat, settings, real Bash + Git + verification, memory search/create, history, isolated drafts and schedules, new-task reply escape, question reply, no JS errors.');
 } finally { await browser?.close(); await app.close(); await rm(dataDir, { recursive: true, force: true }); }

@@ -4,7 +4,9 @@ import { mkdtemp, readFile, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { request as httpRequest } from 'node:http';
+import { EventEmitter } from 'node:events';
 import { createApp } from '../src/server.mjs';
+import { WebTools } from '../src/web.mjs';
 
 const tool = (id, command) => ({id, name:'bash', arguments:{command}});
 const reply = (text = '', toolCalls = []) => ({text, toolCalls, usage:{inputTokens:1,outputTokens:1}});
@@ -127,4 +129,85 @@ test('HTTP rejects hostile hosts/origins and worker tokens, keeps API keys priva
   assert.equal(valid.status,200); assert.equal(await valid.text(),'safe artifact');
   const privateRoute = await request(app,'/.tonk/settings.json');
   assert.equal(privateRoute.status,404); assert.equal((await privateRoute.text()).includes(key),false);
+});
+
+test('a browser handoff keeps the task and session open through window controls and a normal user reply', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tonk-browser-handoff-'));
+  let launches = 0, closed = false, signedIn = false, windowState = 'normal', modelCalls = 0, snapshots = 0, navigationCount = 0, closeCount = 0;
+  let signalClosed;
+  const browserClosed = new Promise(resolve => { signalClosed = resolve; });
+  const context = new EventEmitter();
+  // This fixture replaces only Chromium and the model. No requests go to Google or other sites.
+  const page = {
+    setDefaultTimeout() {},
+    isClosed: () => closed,
+    async goto(url) { assert.equal(url, 'https://accounts.example.test/login'); navigationCount++; },
+    async bringToFront() {},
+    async evaluate() { snapshots++; return []; },
+    async screenshot({ path: file }) { await writeFile(file, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=', 'base64')); },
+    locator: () => ({ innerText: async () => signedIn ? 'Inbox fixture' : 'Sign in fixture' }),
+    url: () => 'https://accounts.example.test/login',
+    title: async () => signedIn ? 'Inbox fixture' : 'Sign in fixture',
+  };
+  context.pages = () => closed ? [] : [page];
+  context.close = async () => { if (!closed) { closed = true; closeCount++; context.emit('close'); signalClosed(); } };
+  context.newCDPSession = async target => {
+    assert.equal(target, page);
+    return {
+      async send(method, params) {
+        if (method === 'Browser.getWindowForTarget') return { windowId: 1, bounds: { windowState } };
+        if (method === 'Browser.setWindowBounds') { windowState = params.bounds.windowState; return {}; }
+        throw new Error(`Unexpected CDP command: ${method}`);
+      },
+      async detach() {},
+    };
+  };
+  const web = new WebTools({ dataDir: dir, visible: true, chromium: { async launchPersistentContext() { launches++; return context; } } });
+  // A scripted model tests the host handoff contract; it does not establish live-model prompt compliance.
+  const model = async ({ messages }) => {
+    modelCalls++;
+    if (modelCalls === 1) return reply('', [tool('open-browser', "tonk browser open 'https://accounts.example.test/login'")]);
+    if (modelCalls === 2) return reply('', [tool('request-login', "tonk ask 'Please sign in in the browser, then tell me when you are done.'")]);
+    if (modelCalls === 3) {
+      assert.ok(messages.some(message => message.role === 'user' && message.content === 'Done'));
+      return reply('', [tool('check-login', 'tonk browser snapshot')]);
+    }
+    assert.equal(modelCalls, 4);
+    assert.ok(messages.some(message => message.toolCallId === 'check-login' && message.content.includes('Inbox fixture')));
+    return reply('The fixture inbox is open.');
+  };
+  const app = await createApp({ dataDir: dir, port: 0, model, web });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+  await configure(app);
+  const initial = await api(app, '/api/state');
+  const task = await api(app, '/api/chat', { method: 'POST', data: { conversationId: initial.conversationId, content: 'Open Gmail' } });
+  await waitForTask(app, task.id, 'waiting');
+  const waiting = await api(app, `/api/tasks/${task.id}`);
+  assert.equal(waiting.task.waitReason, 'question');
+  assert.deepEqual(waiting.task.browser, { active: true, mode: 'window', controls: true });
+  assert.equal(closed, false);
+  assert.equal(modelCalls, 2);
+  await api(app, `/api/tasks/${task.id}/browser`, { method: 'POST', data: { action: 'minimize' } });
+  assert.equal(windowState, 'minimized');
+  await api(app, `/api/tasks/${task.id}/browser`, { method: 'POST', data: { action: 'show' } });
+  assert.equal(windowState, 'normal');
+  assert.equal(modelCalls, 2, 'window controls must not resume or poll the model');
+  assert.equal(launches, 1);
+  assert.equal(navigationCount, 1);
+  assert.equal(snapshots, 1);
+  assert.equal(closed, false);
+  signedIn = true; // Simulates the human completing login directly in the same browser.
+  await api(app, `/api/tasks/${task.id}/reply`, { method: 'POST', data: { content: 'Done' } });
+  await waitForTask(app, task.id, 'completed');
+  await browserClosed;
+  assert.equal(modelCalls, 4);
+  assert.equal(snapshots, 2, 'the resumed task observes the same browser again');
+  assert.equal(launches, 1);
+  assert.equal(closeCount, 1);
+  assert.equal(app.engine.store.list('tasks').length, 1);
+  const finished = await api(app, `/api/tasks/${task.id}`);
+  assert.equal(finished.task.browser, null);
+  const staleControl = await request(app, `/api/tasks/${task.id}/browser`, { method: 'POST', data: { action: 'show' } });
+  assert.equal(staleControl.status, 400);
+  assert.match((await staleControl.json()).error, /no active browser window/);
 });

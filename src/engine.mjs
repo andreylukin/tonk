@@ -25,6 +25,7 @@ export class Engine extends EventEmitter {
     this.controlUrl = '';
     this.runtime = runtime || new Runtime({ dataDir: this.store.dataDir, hostCommand: request => this.command(request.taskId, request.args, request) });
     this.web = web || new WebTools({ dataDir: this.store.dataDir });
+    this.web.on?.('change', () => { if (!this.closed) this.emit('change'); });
     for (const task of this.store.list('tasks', t => t.status === 'running')) {
       this.store.patch('tasks', task.id, { status: 'interrupted', error: 'The service stopped during execution. Review recorded actions before resuming; commands will not be replayed automatically.' });
       this.store.event('task.interrupted', task.id, { reason: 'service_restart' });
@@ -58,7 +59,14 @@ export class Engine extends EventEmitter {
     this.emit('change'); this.kick();
     return this.publicTask(task);
   }
-  publicTask(task) { if (!task) return null; const { transcript, waitRequest, ...safe } = task; return safe; }
+  publicTask(task) { if (!task) return null; const { transcript, waitRequest, ...safe } = task; return { ...safe, browser: TERMINAL.has(task.status) ? null : this.web.state?.(task.id) || null }; }
+  async browserWindow(taskId, action) {
+    const task = this.store.get('tasks', taskId);
+    if (!task || TERMINAL.has(task.status)) throw new Error('This task has no active browser window.');
+    if (!this.web.controlWindow) throw new Error('Browser window controls are unavailable.');
+    await this.web.controlWindow(taskId, action);
+    return this.publicTask(this.store.get('tasks', taskId));
+  }
   capabilities() { return { ...this.runtime.capabilities(), browser: this.web.available(), configured: !!(this.store.settings().model && (this.store.settings().apiKey || this.store.settings().provider === 'compatible')) }; }
   state(conversationId) {
     const conversations = this.store.list('conversations');

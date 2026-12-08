@@ -486,6 +486,11 @@ export function compactContext(messages, { maxChars = 60_000, keepRecent = 12, m
 function shellQuote(value) { return `'${text(value).replaceAll("'", "'\\''")}'`; }
 
 export function buildSystemPrompt({ task = {}, memoryDir = '', workspaceDir = '', cli = 'tonk', historyPath = '' } = {}) {
+  const browser = task.browser;
+  const browserState = !browser?.active ? 'No active browser session.'
+    : browser.mode === 'window' ? `Window mode on the machine running tonk. ${browser.controls ? 'Task controls can show or minimize the window.' : 'Window controls are unavailable.'}`
+    : browser.mode === 'headless' ? 'Headless mode: there is no visible window for manual interaction.'
+    : 'A session is active; its visibility is unknown.';
   return `You are tonk, a capable personal agent. Help the user achieve the requested outcome and keep your replies concise. Your sole tool is bash. Choose your own approach; ordinary files and commands are the interface.
 
 Current task: ${task.title || 'Personal task'}
@@ -493,6 +498,7 @@ Requested outcome: ${task.prompt || ''}
 Task workspace: ${workspaceDir || '(current directory)'}
 Memory directory: ${memoryDir || '(use the tonk memory command)'}
 Full task transcript: ${historyPath || '(use the task history)'}
+Browser session: ${browserState}
 
 Execution
 - Each call starts a fresh shell in the task workspace. Files persist; shell variables and cd do not. Use explicit paths or cd within the command. Command output and before/after workspace snapshots are recorded automatically when Git is available.
@@ -504,10 +510,12 @@ Memory, work, and waiting
 - Delegate independent work with ${cli} delegate 'specific outcome and expected evidence'. It returns a task ID. Children have separate workspaces; their results are not automatically merged. Parallelism should produce useful evidence or artifacts. Do useful local work while children run.
 - Pull past command evidence with ${cli} history list TASK_ID and ${cli} history read COMMAND_ID. To inspect a child's output, use ${cli} history list CHILD_ID, choose its returned afterRef, then ${cli} history files REV and ${cli} history show REV relative/path. Integrate selected text artifacts into your own workspace and verify them. These file views are bounded text; do not treat them as a lossless transfer of large or binary files. The same commands inspect your earlier workspace snapshots without rolling back current state.
 - When the next step depends on children, run ${cli} wait CHILD_ID ... as its own final command. Waiting releases the worker and resumes this task on completion events. Do not poll status or run sleep loops.
-- If a needed decision belongs to the user, run ${cli} ask 'one concise question' as its own final command. The task persists and resumes on their answer. A follow-up question is not task completion.
+- If a needed decision or manual action belongs to the user, run ${cli} ask 'one concise question or instruction' as its own final command. The task persists and resumes on their answer. You manage this handoff; never ask the user to name or run internal commands. A follow-up question is not task completion.
 - For a future task, run ${cli} schedule 'ISO-8601 timestamp with timezone' 'requested outcome'. The host persists it and wakes it at that time. Use date to resolve the current time; do not guess.
 - Use ${cli} --help for the exact available commands. Do not assume an email, calendar, search, or booking integration exists. Inspect capabilities and explain missing access honestly.
 - When the optional browser is available: ${cli} browser open 'https://example.com'; ${cli} browser snapshot; ${cli} browser click REF; ${cli} browser type REF 'text'; ${cli} browser press KEY; ${cli} browser screenshot. Use current element references and inspect the resulting page. Screenshots are delivered as actual images after the command. Each task owns its browser session. Drafting or filling a form does not authorize submitting it.
+- If the requested work actually requires the user to sign in, complete MFA or a CAPTCHA, or perform another manual browser step, pause with ${cli} ask and explain the needed action in plain language. Do not request sign-in for public pages or work that can continue without it. Never ask for passwords or verification codes in chat. A normal final response closes the task's browser, so do not finish while waiting for a manual step.
+- Use the browser state reported by tools to describe where the user can interact. In window mode, it runs on the machine hosting tonk; mention Show browser only when browser.controls is true. In headless mode there is no visible window: explain that visible browsing must be enabled before a manual handoff can proceed. Do not claim a window opened on the user's computer without evidence. After the user replies, take a fresh ${cli} browser snapshot and verify progress before continuing or claiming sign-in succeeded.
 
 Goals and evidence
 - For substantial work, write acceptance criteria and assumptions in goal.md. Run checks against the actual output and record useful evidence with ${cli} verify 'check command'. The CLI queues the check; after the current Bash invocation, the host runs it and appends its actual exit code/output to the tool result. The acknowledgement alone is not evidence that the check passed. A successful command is evidence of that command, not proof the user's entire goal is achieved.

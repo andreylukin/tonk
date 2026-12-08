@@ -158,6 +158,18 @@ test('untrimmed context unchanged and prompt explains durable waits and evidence
   assert.match(prompt, /Find options/);
 });
 
+test('prompt reports actual browser mode without offering unavailable window controls', () => {
+  const browserLine = browser => buildSystemPrompt({ task: { browser } }).split('\n').find(line => line.startsWith('Browser session:'));
+  assert.equal(browserLine(undefined), 'Browser session: No active browser session.');
+  assert.equal(browserLine({ active: false, mode: 'window', controls: true }), 'Browser session: No active browser session.');
+  assert.equal(browserLine({ active: true, mode: 'headless', controls: false }), 'Browser session: Headless mode: there is no visible window for manual interaction.');
+  assert.match(browserLine({ active: true, mode: 'window', controls: true }), /machine running tonk.*show or minimize/);
+  const unavailable = browserLine({ active: true, mode: 'window', controls: false });
+  assert.match(unavailable, /Window controls are unavailable/);
+  assert.doesNotMatch(unavailable, /show or minimize/);
+  assert.match(browserLine({ active: true }), /visibility is unknown/);
+});
+
 const responsesSettings = { provider: 'openai', apiKey: 'secret-test-key', model: 'test-responses-model' };
 
 test('OpenAI adapter falls back to the Responses API when chat/completions rejects tools', async () => {

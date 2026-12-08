@@ -2,6 +2,8 @@
 
 **A little tank, a lot of follow-through.** A local personal agent with a simple chat interface, durable background tasks, a Bash-only model interface, and memory you can inspect in Git.
 
+![The tonk chat interface](docs/tonk-chat.jpg)
+
 ## Run
 
 Requires **Node.js 24+**, **Git**, and **Bash**. Use Linux, macOS, or WSL on Windows.
@@ -11,7 +13,7 @@ npm install
 npm start
 ```
 
-Open **http://localhost:3210**, then **Settings & connections**. Enter your provider, model ID, and API key. OpenAI, Anthropic, and OpenAI-compatible endpoints are supported. A local compatible endpoint can be keyless. Choose a model that supports tool calling; browser screenshots also require vision support.
+Open **http://localhost:3210**, then **Connect model** or **Your workspace**. Enter your provider, model ID, and API key. OpenAI, Anthropic, and OpenAI-compatible endpoints are supported. A local compatible endpoint can be keyless. Choose a model that supports tool calling; browser screenshots also require vision support.
 
 No model key is included. The production app has no simulated agent or canned answers. Tests inject deterministic model fixtures, explicitly in test code.
 
@@ -34,6 +36,10 @@ TONK_BROWSER_VISIBLE=1 npm start
 
 Browser cookies live outside Git under `.tonk/browser/`. Each task has its own browser profile; that profile persists when the task resumes. Browser sessions remain open during a question so you can complete a login in visible mode. Cross-task account sharing and managed credential integrations are not implemented.
 
+Ask naturally, for example: “Open Gmail so I can sign in.” The agent is instructed to pause for necessary sign-in or other manual steps itself, then inspect the page after your reply. You do not need to name an internal command. This handoff is guided by the model prompt, not automatic website-specific login detection.
+
+Open window-mode sessions have **Show browser** and **Minimize browser** controls on their task cards and in task details. These control the existing native Chromium window without restarting it, navigating away, or closing the session. Minimize sends the window to the taskbar or dock; it does not switch the session to headless mode. Windows appear on the computer running tonk, so WSL needs GUI support. This version has no embedded viewer for a remote browser. Headless sessions cannot be made visible without restarting tonk with the flag above.
+
 ### Try it
 
 - “Remember that I prefer concise answers and direct trains.”
@@ -41,9 +47,15 @@ Browser cookies live outside Git under `.tonk/browser/`. Each task has its own b
 - “Ask me which day works, then save a plan after I answer.”
 - “Delegate two independent approaches to organizing my notes, compare them, and write a recommendation.”
 - “Open https://example.com and describe the page.”
-- Use **Later** in the composer to schedule a task.
+- Use **Schedule** in the composer to schedule a task.
 
 Generated files can be downloaded from task details. Tasks show live command records and separate verification evidence. Memory can be searched, edited, and removed in the UI.
+
+### Interface
+
+Start in Chat, then use **Work** to review questions, active tasks, and completed results. **Needs you** brings questions, failures, and interrupted tasks to the front. Conversation activity stays beside the conversation it belongs to, and the composer keeps separate drafts when you switch conversations.
+
+The interface uses the existing tonk tank mark, forest-green navigation, and orange action color. Its layout was informed by inspected Mobbin references: [Plane's chat composer and suggestions](https://mobbin.com/screens/836a4507-d69f-4bdd-9f02-565c2cec0584?utm_source=chatgpt&utm_medium=ai-assistant&utm_source_platform=mcp) and [Asana's grouped inbox with items requiring action first](https://mobbin.com/screens/ce717ee0-8445-49d2-9dda-227a396cef9a?utm_source=chatgpt&utm_medium=ai-assistant&utm_source_platform=mcp). Those references informed structure; their branding and screenshots are not included in the application.
 
 ## What is implemented
 
