@@ -41,8 +41,12 @@ function checkOrigin(server, input) {
   const url = new URL(input);
   const parallel = presets.get(server.id) === server.url && url.protocol === 'https:' &&
     !url.port && (url.hostname === 'parallel.ai' || url.hostname.endsWith('.parallel.ai'));
-  if (url.username || url.password || (!parallel && url.origin !== new URL(server.url).origin &&
-      url.origin !== server.authOrigin)) throw new Error('Untrusted OAuth origin');
+  // Providers such as Google authorize and issue tokens on separate hosts, so
+  // a connection can declare every trusted OAuth origin.
+  const trusted = [new URL(server.url).origin,
+    ...(server.authOrigins || (server.authOrigin ? [server.authOrigin] : []))];
+  if (url.username || url.password || (!parallel && !trusted.includes(url.origin)))
+    throw new Error('Untrusted OAuth origin');
   return url;
 }
 
@@ -51,7 +55,8 @@ function provider(server, flow, persist) {
     redirectUrl: server.redirect,
     clientMetadata: {
       client_name:'Tonk', redirect_uris:[server.redirect], response_types:['code'],
-      grant_types:['authorization_code','refresh_token'], token_endpoint_auth_method:'none'
+      grant_types:['authorization_code','refresh_token'], token_endpoint_auth_method:'none',
+      ...(server.scopes ? { scope: server.scopes } : {})
     },
     state: () => flow.state,
     clientInformation: () => server.client,
@@ -70,7 +75,12 @@ function provider(server, flow, persist) {
     codeVerifier: () => flow.verifier,
     redirectToAuthorization(url) {
       if (!flow.interactive) throw new Error(reconnect);
-      flow.authorization = checkOrigin(server, url).href;
+      const checked = checkOrigin(server, url);
+      // Pre-registered providers such as Google only issue a refresh token
+      // when the authorization request asks for offline access.
+      if (server.offline && !checked.searchParams.has('access_type'))
+        checked.searchParams.set('access_type', 'offline');
+      flow.authorization = checked.href;
     }
   };
 }
@@ -126,6 +136,20 @@ export class Integrations {
         } catch (error) {
           flow.unreachable = url.hostname;
           throw error;
+        }
+        // Narrow provider-advertised scopes to this connection's configured
+        // set, so consent never requests more than the user approved.
+        if (server.scopes && url.pathname.includes('/.well-known/oauth-protected-resource') && response.ok) {
+          try {
+            const meta = await response.json();
+            if (Array.isArray(meta.scopes_supported)) {
+              const allowed = new Set(server.scopes.split(/\s+/));
+              meta.scopes_supported = meta.scopes_supported.filter(scope => allowed.has(scope));
+              if (!meta.scopes_supported.length) delete meta.scopes_supported;
+              response = new Response(JSON.stringify(meta),
+                { status: response.status, headers: { 'content-type': 'application/json' } });
+            }
+          } catch { /* leave provider metadata untouched */ }
         }
         // Do not transparently retry a potentially side-effecting tool invocation.
         if (flow.calling && [401,403].includes(response.status)) {
@@ -185,7 +209,7 @@ export class Integrations {
     });
   }
 
-  async connect({id,url,authOrigin}, origin, complete) {
+  async connect({id,url,authOrigin,clientId,clientSecret,scopes}, origin, complete) {
     if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,39}$/.test(id) || ['chrome','tonk'].includes(id))
       throw new Error('Use a short lowercase server name with letters, numbers and hyphens.');
     return this.exclusive(id, async () => {
@@ -198,7 +222,20 @@ export class Integrations {
       const endpoint = presets.get(id) || parseEndpoint(url);
       if (existing && existing.url !== endpoint) throw new Error('Disconnect the previous server first.');
       const server = {id, url:endpoint, redirect:origin + '/oauth/mcp/callback'};
-      if (authOrigin && !presets.has(id)) server.authOrigin = new URL(parseEndpoint(authOrigin)).origin;
+      if (authOrigin && !presets.has(id))
+        server.authOrigins = authOrigin.trim().split(/\s+/).map(value => new URL(parseEndpoint(value)).origin);
+      if (clientId || clientSecret) {
+        if (!clientId || !clientSecret || /\s/.test(clientId) || /\s/.test(clientSecret))
+          throw new Error('Enter both the OAuth client ID and secret, without spaces.');
+        server.client = { client_id: clientId, client_secret: clientSecret };
+        server.offline = true;
+      }
+      if (scopes && scopes.trim()) {
+        const list = scopes.trim().split(/\s+/);
+        if (list.some(scope => !/^[\w:.\-/]+$/.test(scope)))
+          throw new Error('Enter OAuth scopes separated by spaces.');
+        server.scopes = list.join(' ');
+      }
       for (const [key,p] of this.pending) {
         if (p.server.id === id || p.expires <= Date.now()) this.pending.delete(key);
       }

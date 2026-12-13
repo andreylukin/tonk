@@ -348,10 +348,10 @@ function connectionCard(task) {
   status.setAttribute('role','status');
   const input = {id,nonce,taskId:task.id};
   if (!parallel) {
-    for (const [key,label] of [['url','HTTPS endpoint'],['authOrigin','OAuth origin (if different)']]) {
+    for (const [key,label,type] of [['url','HTTPS endpoint','url'],['authOrigin','OAuth origins (space-separated, if different)','text'],['clientId','OAuth client ID (if pre-registered)','text'],['clientSecret','OAuth client secret','password'],['scopes','OAuth scopes (space-separated, optional)','text']]) {
       const field = el('label','',label);
       const control = el('input');
-      control.type = 'url';
+      control.type = type;
       control.autocomplete = 'off';
       control.addEventListener('input',() => { input[key] = control.value.trim(); });
       field.append(control);
@@ -416,7 +416,8 @@ window.addEventListener('pageshow',event => {
   if (event.persisted) { restoreConnection(); refresh(); }
 });
 $('mcp-add').addEventListener('click', () => manageMcp({
-  id:$('mcp-name').value.trim(),url:$('mcp-url').value.trim(),authOrigin:$('mcp-auth').value.trim()
+  id:$('mcp-name').value.trim(),url:$('mcp-url').value.trim(),authOrigin:$('mcp-auth').value.trim(),
+  clientId:$('mcp-client-id').value.trim(),clientSecret:$('mcp-client-secret').value.trim(),scopes:$('mcp-scopes').value.trim()
 }));
 function renderBrowserSetup() {
   const status = ['localhost','127.0.0.1','[::1]'].includes(location.hostname) && location.protocol === 'http:'
