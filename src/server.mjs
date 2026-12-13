@@ -68,7 +68,7 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
           await engine.integrations.callback(url.searchParams, appOrigin);
           success = true;
         } catch { /* Never echo a provider error or code in the page. */ }
-        res.writeHead(303, {location: success ? '/?mcp=connected#chat' : '/?mcp=failed#chat', 'cache-control':'no-store'});
+        res.writeHead(303, {location: success ? '/?mcp=connected#chat' : '/?mcp=failed#chat', 'cache-control':'no-store', 'referrer-policy':'no-referrer'});
         return res.end();
       }
       if (path === '/api/mcp/servers') {

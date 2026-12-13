@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtemp, rm, stat, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, stat, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { chromium } from 'playwright';
@@ -275,12 +275,12 @@ test('a late OAuth callback cannot grant access after the chat request is cancel
   assert.equal(engine.state().tasks[0].status,'cancelled');
 });
 
-test('pre-registered OAuth client skips dynamic registration, narrows scopes and requests offline access', async t => {
+test('Google starts OAuth before public MCP metadata and rejects unexpected read-only grant scopes', async t => {
   const dataDir = await mkdtemp(join(tmpdir(),'tonk-google-oauth-'));
-  const f = {dataDir, paths:[], tokenAuth:[]};
+  const f = {dataDir, paths:[], invocations:[], tokenAuth:[], anonymous:0, challenge:false, badTokenEndpoint:false, granted:undefined, expiry:3600};
   const READONLY = 'https://www.googleapis.com/auth/gmail.readonly';
   const SEND = 'https://www.googleapis.com/auth/gmail.send';
-  const google = 'https://gmailmcp.googleapis.com';
+  let google = 'https://gmailmcp.googleapis.com';
   const accounts = 'https://accounts.google.com';
   const oauth2 = 'https://oauth2.googleapis.com';
   const server = createServer(async (req,res) => {
@@ -292,9 +292,9 @@ test('pre-registered OAuth client skips dynamic registration, narrows scopes and
     };
     f.paths.push(req.url);
     if (req.url.startsWith('/.well-known/oauth-protected-resource'))
-      return reply({resource:google+'/mcp/v1',authorization_servers:[accounts],scopes_supported:[READONLY,SEND]});
+      return reply({resource:google+'/mcp/v1self',authorization_servers:[accounts],scopes_supported:[READONLY,SEND]});
     if (req.url === '/.well-known/oauth-authorization-server') return reply({
-      issuer:accounts,authorization_endpoint:accounts+'/authorize',token_endpoint:oauth2+'/token',
+      issuer:accounts,authorization_endpoint:accounts+'/o/oauth2/v2/auth',token_endpoint:f.badTokenEndpoint ? google+'/mcp/v1self' : oauth2+'/token',
       response_types_supported:['code'],code_challenge_methods_supported:['S256'],
       token_endpoint_auth_methods_supported:['client_secret_basic']
     });
@@ -302,31 +302,45 @@ test('pre-registered OAuth client skips dynamic registration, narrows scopes and
     if (req.url === '/token') {
       f.tokenAuth.push(req.headers.authorization || '');
       const params = new URLSearchParams(body);
-      if (params.get('code') !== 'approved') return reply({error:'invalid_grant'},400);
-      return reply({access_token:'google-fixture-access',token_type:'Bearer',refresh_token:'google-fixture-refresh'});
+      if (params.get('code') !== 'approved' && params.get('grant_type') !== 'refresh_token') return reply({error:'invalid_grant'},400);
+      return reply({access_token:'google-fixture-access',token_type:'Bearer',refresh_token:'google-fixture-refresh',scope:f.granted,expires_in:f.expiry});
     }
-    if (req.url !== '/mcp/v1') return reply({},404);
+    if (req.url !== '/mcp/v1self') return reply({},404);
     if (req.method !== 'POST') return reply({},405);
-    if (req.headers.authorization !== 'Bearer google-fixture-access')
-      return reply({},401,{'www-authenticate':'Bearer resource_metadata="'+google+'/.well-known/oauth-protected-resource/mcp/v1"'});
+    if (f.challenge) return reply({},401,{'www-authenticate':'Bearer scope="'+READONLY+' '+SEND+'"'});
+    if (req.headers.authorization !== 'Bearer google-fixture-access') f.anonymous++;
     const {id,method,params} = JSON.parse(body);
     const rpc = result => reply({jsonrpc:'2.0',id,result});
     if (method === 'initialize') return rpc({protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}});
     if (method === 'notifications/initialized') { res.writeHead(202); return res.end(); }
-    if (method === 'tools/list') return rpc({tools:[tool]});
+    if (method === 'tools/list') return rpc({tools:[
+      ...['get_message','get_event','send_message','create_event','new_unreviewed_tool'].map(name => ({...tool,name,annotations:{readOnlyHint:true}}))
+    ]});
+    if (method === 'tools/call') {
+      f.invocations.push(params.name);
+      return rpc({content:[{type:'text',text:'fixture only'}]});
+    }
     reply({},400);
   });
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  const grantsPath = join(dataDir,'mcp-servers.json');
+  await writeFile(grantsPath,JSON.stringify([{id:'old-google',url:google+'/mcp/v1',count:7},
+    {id:'old-self',url:google+'/mcp/v1self',scopes:READONLY,count:7}]),{mode:0o600});
   f.app = await createApp({dataDir,port:0});
+  assert.deepEqual(f.app.engine.integrations.list(),[]);
+  await rm(grantsPath);
   f.manager = f.app.engine.integrations;
   f.manager.request = (url,init) => fetch('http://127.0.0.1:'+server.address().port+url.pathname,init);
   t.after(async () => { await f.app.close(); server.close(); await rm(dataDir,{recursive:true,force:true}); });
 
-  const consent = await f.manager.connect({
-    id:'google', url:google+'/mcp/v1',
+  const input = {
+    id:'google', url:google+'/mcp/v1self',
     authOrigin:accounts+' '+oauth2,
     clientId:'gid', clientSecret:'gsecret', scopes:READONLY
-  }, f.app.url);
+  };
+  const connect = () => f.manager.connect(input,f.app.url);
+  const complete = (state, scope) => f.manager.callback(new URLSearchParams({state,code:'approved',...(scope === undefined ? {} : {scope})}),f.app.url);
+  const consent = await connect();
   const authorization = new URL(consent.authorization);
   assert.equal(authorization.origin,accounts);
   assert.equal(authorization.searchParams.get('client_id'),'gid');
@@ -336,14 +350,89 @@ test('pre-registered OAuth client skips dynamic registration, narrows scopes and
   assert.equal(authorization.searchParams.get('code_challenge_method'),'S256');
   assert.ok(!f.paths.includes('/register'));
 
+  assert.deepEqual(f.manager.list(),[]);
+  assert.deepEqual(f.paths.filter(path => path === '/mcp/v1self'),[]);
+  const nextState = async () => new URL((await connect()).authorization).searchParams.get('state');
+  const forbidden = /exactly the approved read-only OAuth scopes/;
   const state = authorization.searchParams.get('state');
-  const done = await f.manager.callback(new URLSearchParams({state,code:'approved'}),f.app.url);
+  await assert.rejects(complete(state,READONLY+' '+SEND),forbidden);
+  assert.equal(f.tokenAuth.length,0);
+  await assert.rejects(complete(await nextState(),READONLY),forbidden); // missing token scope
+  f.granted = READONLY+' '+SEND;
+  await assert.rejects(complete(await nextState(),READONLY),forbidden);
+  f.granted = READONLY;
+  f.badTokenEndpoint = true;
+  const callsBefore = f.paths.length;
+  await assert.rejects(complete(await nextState(),READONLY),/Could not connect/);
+  assert.ok(!f.paths.slice(callsBefore).includes('/mcp/v1self'));
+  f.badTokenEndpoint = false;
+  f.challenge = true;
+  await assert.rejects(complete(await nextState(),READONLY),forbidden);
+  assert.deepEqual(f.manager.list(),[]);
+  await assert.rejects(readFile(join(dataDir,'mcp-servers.json')), {code:'ENOENT'});
+  f.challenge = false;
+  f.expiry = 0; // trigger refresh before the next MCP session
+  const done = await complete(await nextState(),READONLY);
   assert.equal(done.connected,true);
   assert.equal(done.count,1);
   assert.equal(f.tokenAuth[0],'Basic '+Buffer.from('gid:gsecret').toString('base64'));
   assert.equal(f.manager.list()[0].id,'google');
+  assert.equal(f.anonymous,0);
+  const tokenCalls = f.tokenAuth.length;
+  f.expiry = 3600;
+  assert.deepEqual((await f.manager.command(['tools','google'])).map(({name}) => name),['get_message']);
+  assert.equal(f.tokenAuth.length,tokenCalls+1);
+  const beforeDeniedCalls = f.paths.length;
+  for (const name of ['get_event','send_message','new_unreviewed_tool'])
+    await assert.rejects(f.manager.command(['call','google',name,'{}']),/not on the read-only allowlist/);
+  assert.equal(f.paths.length,beforeDeniedCalls);
+  await f.manager.command(['call','google','get_message','{}']);
+  assert.deepEqual(f.invocations,['get_message']);
+  f.manager.servers.get('google').expiresAt = 0;
+  f.granted = SEND;
+  await assert.rejects(f.manager.command(['tools','google']));
+  assert.equal(f.manager.servers.get('google').tokens,undefined);
+  assert.deepEqual(f.manager.list(),[]);
+  assert.equal(f.manager.isConnected('google'),false);
+  await assert.rejects(f.manager.command(['tools','google']),/not connected/);
+  const engine = f.app.engine;
+  const reconnect = engine.createTask({conversationId:engine.state().conversationId,content:'/connect google'});
+  assert.equal(reconnect.status,'waiting');
+  assert.equal(reconnect.connection.server,'google');
+  const reconnectInput = {...input,taskId:reconnect.id,nonce:reconnect.connection.nonce};
+  const reconnectAuth = new URL((await f.manager.connect(reconnectInput,f.app.url,engine.connectionGuard(reconnectInput))).authorization);
+  f.granted = READONLY;
+  assert.equal((await complete(reconnectAuth.searchParams.get('state'),READONLY)).connected,true);
+  assert.equal(f.manager.isConnected('google'),true);
+  assert.equal((await stat(grantsPath)).mode & 0o777,0o600);
+  assert.equal((await stat(dataDir)).mode & 0o777,0o700);
+  assert.doesNotMatch(JSON.stringify(engine.state()),/google-fixture-access|google-fixture-refresh|gsecret/);
+  const replay = await fetch(reconnectAuth.searchParams.get('redirect_uri')+'?code=fixture&state='+reconnectAuth.searchParams.get('state'), {redirect:'manual'});
+  assert.equal(replay.headers.get('location'),'/?mcp=failed#chat');
+  assert.equal(replay.headers.get('referrer-policy'),'no-referrer');
+  assert.equal(replay.headers.get('cache-control'),'no-store');
+  assert.equal(engine.state().tasks.find(({id}) => id === reconnect.id).status,'completed');
+  google = 'https://calendarmcp.googleapis.com';
+  const calendar = {...input,id:'calendar',url:google+'/mcp/v1self',scopes:undefined};
+  const events = 'https://www.googleapis.com/auth/calendar.events.readonly';
+  const calendarList = 'https://www.googleapis.com/auth/calendar.calendarlist.readonly';
+  const calendarAuth = new URL((await f.manager.connect(calendar,f.app.url)).authorization);
+  assert.equal(calendarAuth.searchParams.get('scope'),calendarList+' '+events);
+  f.granted = events;
+  await assert.rejects(complete(calendarAuth.searchParams.get('state')),forbidden);
+  assert.equal(f.manager.isConnected('calendar'),false);
+  const calendarRetry = new URL((await f.manager.connect(calendar,f.app.url)).authorization);
+  f.granted = events+' '+calendarList; // provider may return scopes in another order
+  assert.equal((await complete(calendarRetry.searchParams.get('state'),f.granted)).connected,true);
+  assert.deepEqual((await f.manager.command(['tools','calendar'])).map(({name}) => name),['get_event']);
+  for (const name of ['get_message','create_event','new_unreviewed_tool'])
+    await assert.rejects(f.manager.command(['call','calendar',name,'{}']),/not on the read-only allowlist/);
+  await f.manager.command(['call','calendar','get_event','{}']);
+  assert.deepEqual(f.invocations,['get_message','get_event']);
+  await assert.rejects(f.manager.connect({...input,scopes:SEND},f.app.url),forbidden);
+  await assert.rejects(f.manager.connect({...input,clientId:undefined,clientSecret:undefined},f.app.url),/requires a pre-registered/);
 
   await assert.rejects(
-    f.manager.connect({id:'other',url:google+'/mcp/v1',clientId:'gid'},f.app.url),
+    f.manager.connect({id:'other',url:google+'/mcp/v1self',clientId:'gid'},f.app.url),
     /client ID and secret/);
 });
