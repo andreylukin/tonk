@@ -16,13 +16,21 @@
     "test": "node --test test/*.test.mjs",
     "test:browser": "node scripts/browser-smoke.mjs",
     "test:wasm": "node scripts/wasm-smoke.mjs",
-    "test:bombadil": "node scripts/bombadil.mjs"
+    "test:bombadil": "node scripts/bombadil.mjs",
+    "test:accessibility": "node scripts/accessibility.mjs"
   },
   "dependencies": {
+    "@a2ui/web_core": "0.18.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ipaddr.js": "2.2.0",
+    "marked": "18.4.1",
     "playwright": "1.65.2",
-    "unkernel": "0.3.0-261207-8a09fc1"
+    "undici": "7.30.5",
+    "unkernel": "0.3.0-261207-8a09fc1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@antithesishq/bombadil": "0.8.1"
+    "@antithesishq/bombadil": "0.8.1",
+    "axe-core": "4.14.1"
   }
 }

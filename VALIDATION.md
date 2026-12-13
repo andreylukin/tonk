@@ -1,10 +1,24 @@
 # Implementation validation
 
+## Projects and chat usability
+
+Run `node --test test/projects.test.mjs` with Chromium installed. The tests exercise project creation with a delayed live update, Markdown import, draft recovery, delayed saves, startup connection failures, stale edit rejection, project context, restart, multi-tab drafts, conversation search, task failure and resume, and stopping work. Two tabs restore independent chats and drafts after a reload. A 100-message history checks the reader's scroll position across live changes. A mobile formatting test checks that a table scrolls inside the message and embedded markup cannot load remote images.
+
+Run `npm run test:accessibility` for 30 Chromium checks using axe-core and explicit horizontal overflow checks. Checks cover desktop and phone widths, landscape connections, scheduling and both color themes. The fixtures cover the composer, project setup, model settings, navigation, formatted answers, inline controls, search, Work, Memory and History. Automated coverage cannot establish full accessibility compliance.
+
+### Large workspace check
+
+A separate local Playwright exercise populated 40 projects with 800 chats and 8,000 synthetic messages. All 40 single-tab searches opened the requested message. Median time from the keyboard shortcut to focusing the result was 344 ms. With two tabs, live updates every 2.5 seconds and periodic reloads, 321 searches preserved the expected chat, project and draft through 156 refresh events. Median time increased to 1.11 seconds and the 95th percentile reached 1.66 seconds. These timings include browser automation on the cloud host. Results may vary by machine and workload.
+
+## A2UI and chat
+
+Run `node --test test/a2ui.test.mjs` with Chromium, Unkernel and MCPFS installed. The scripted model sends A2UI v0.9 through guest Bash. Chromium reloads a pending card, changes tabs and a slider, switches chats, retries a failed submission, submits an action, receives a partial component update, and submits again at desktop width. The test checks the two action payloads, rejects stale actions and checks the final chat reply. A second Chromium test uses a loopback Chat Completions fixture through the production provider adapter. It checks that a project request reaches the endpoint and a surface survives a service restart with the correct action and tool history. Unit tests cover cycles, unsafe components, invalid paths, typed input and deletion. The disposable Bombadil workspace includes a generated surface and checks chat tool visibility and surface isolation.
+
 ## Unkernel and Chrome update
 
 The cloud run used Node.js 24, system Chromium, the pinned Playwright release, Unkernel Debian and the ARM64 OpenAI MCPFS driver.
 
-- `TONK_TEST_UNKERNEL=1 npm test` passed all 130 tests with no skips.
+- `TONK_TEST_UNKERNEL=1 npm test` passed all 152 tests with no skips.
 - `npm run test:wasm` passed the standalone Linux guest smoke test.
 - `npm run test:browser` passed the desktop and mobile Chromium smoke test.
 
@@ -14,9 +28,15 @@ Browser setup tests check profile locking, launch failures, environment filterin
 
 These checks do not cover installation of password manager extensions, live third-party sign-in, paid model inference or the native desktop window manager.
 
+## External MCP and OAuth
+
+Run `node --test test/integrations.test.mjs` with Chromium and the MCPFS driver installed. The end-to-end test sends a chat request in Chromium, pauses an Unkernel task, selects a connection card and approves a fixture OAuth grant in the same tab. It checks PKCE, callback replay protection, private file permissions and the resulting tool list. Tonk restores the unsent draft and resumes the original task automatically. The test runs the external tool through `/mcp/tools/mcp`, checks the returned result and disconnects. A mobile test covers setup without a model, denied consent, retry and reuse of a connection. Separate tests cover late callbacks after cancellation, refresh after restart, denied calls, cancelled and expired sign-ins, untrusted OAuth origins, private endpoints and network errors.
+
+The fixture uses a local HTTP provider and a scripted model. The cloud network blocked the live Parallel metadata request before authorization. No real grant, paid search or live OpenAI inference was verified.
+
 ## Browser exploration and recovery
 
-The Node suite includes 16 real Chromium journeys, 37 guest and MCP checks, 16 seeded schedules of 30 steps each, and all eight combinations of recorded results for a three-call interrupted batch. Run a single seed with `node --test --test-name-pattern='seed 12$' test/workflow-properties.test.mjs`. The Playwright smoke test also blocks state refreshes during conversation creation to reproduce a selection race found by Bombadil. It checks theme persistence, contrast on the welcome screen, mobile layout and draft preservation.
+The Node suite includes Chromium journeys, guest and MCP checks, 16 seeded schedules of 30 steps each, and all eight combinations of recorded results for a three-call interrupted batch. Run a single seed with `node --test --test-name-pattern='seed 12$' test/workflow-properties.test.mjs`. The Playwright smoke test also blocks state refreshes during conversation creation to reproduce a selection race found by Bombadil. It checks theme persistence, contrast on the welcome screen, mobile layout and draft preservation.
 
 Run `npm ci` with development dependencies and install Chromium. Set `TONK_CHROMIUM_PATH` to the browser executable when Chrome is outside the normal search path. [Bombadil 0.8.1](https://github.com/antithesishq/bombadil/releases/tag/v0.8.1) runs locally under the MIT license. No Antithesis account is required.
 
@@ -28,9 +48,25 @@ npx --no-install bombadil browser inspect test-results/bombadil-phone-EXAMPLE/ru
 npm run test:bombadil -- --replay test-results/bombadil-phone-EXAMPLE/run.bin
 ```
 
+### Extended Chromium run
+
+The 2026-12-13 run used Node 24.22.3 and headless Chromium 156 on Linux. The command was `npm run test:bombadil -- --no-sandbox --duration 600s` against an isolated, disposable local app. The flag is specific to this environment. Keep the browser sandbox enabled where available.
+
+| Starting view | States | Violations |
+| --- | ---: | ---: |
+| Desktop chat | 5,367 | 0 |
+| Phone chat | 6,017 | 0 |
+| Work | 6,042 | 0 |
+| Memory | 7,328 | 0 |
+| History | 6,999 | 0 |
+| Empty account | 8,471 | 0 |
+| **Total** | **40,224** | **0** |
+
+The traces contain 1,690 viewport changes and 481 reloads. These counts describe states visited during one randomized run. They do not measure unique paths or guarantee coverage of every interaction. The 21 tests in `test/projects.test.mjs`, `test/a2ui.test.mjs` and `test/integrations.test.mjs` also passed five consecutive runs with no skips. The scripted providers exercise the client and server locally.
+
 The default run gives each of desktop, phone, work, memory, history and empty 15 seconds. Each scenario starts a disposable loopback server with a fixture model. The tester can submit forms and delete records. The runner accepts no live target URL. It saves scenario metadata, a binary trace and a summary in ignored test-results directories. Replay starts a fresh fixture and can diverge when timing or available actions change. Use the original trace to inspect such failures.
 
-The 27 Tonk properties cover navigation, filters, drawer focus boundaries, task controls, settings, theme state, layout and more. Bombadil also checks browser errors. The runner fails on a violation or insufficient interaction. Time-bounded random exploration samples paths and does not establish exhaustive coverage.
+The Tonk properties cover navigation, project selection, surface tabs, chat links, schedule visibility, the connections menu, filters, drawer focus boundaries, task controls, settings, theme state and layout. Bombadil also checks browser errors. The runner fails on a violation or insufficient interaction. Time-bounded random exploration samples paths and does not establish exhaustive coverage.
 
 The cloud container lacks a working Chromium sandbox helper. Only in an isolated environment with this trusted fixture, append `--no-sandbox` after the npm argument separator. The default keeps Chromium sandboxing enabled.
 

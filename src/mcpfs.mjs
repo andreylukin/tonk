@@ -1,9 +1,11 @@
 // Keep the server task-scoped. The guest can request only the same operations as
 // the tonk command, never an arbitrary host executable or another task's token.
 const operations = {
+  mcp: 'Request a connection in chat, list servers, inspect tools or call a tool with JSON arguments',
   task: 'Inspect the current task or a task in this goal',
   memory: 'List, search, get, write or inspect memory history',
   history: 'List or read recorded commands and workspace snapshots',
+  a2ui: 'Render or update an inline A2UI v0.9 surface from a JSON message batch',
   ask: 'Ask the user a question and suspend this task',
   delegate: 'Delegate a task to a separate workspace',
   wait: 'Wait for child task IDs',

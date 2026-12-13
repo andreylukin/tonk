@@ -1,3 +1,4 @@
+import { searchChats } from './projects.mjs';
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { readFile, readdir, stat, realpath } from 'node:fs/promises';
@@ -60,6 +61,29 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
         req.on('close', () => { clearInterval(heartbeat); subscribers.delete(res); }); return;
       }
       if (path === '/api/state' && method === 'GET') return json(res, engine.state(url.searchParams.get('conversationId')));
+      const appOrigin = reqHost === tonkHost ? 'https://' + reqHost : 'http://' + reqHost;
+      if (path === '/oauth/mcp/callback' && method === 'GET') {
+        let success = false;
+        try {
+          await engine.integrations.callback(url.searchParams, appOrigin);
+          success = true;
+        } catch { /* Never echo a provider error or code in the page. */ }
+        res.writeHead(303, {location: success ? '/?mcp=connected#chat' : '/?mcp=failed#chat', 'cache-control':'no-store'});
+        return res.end();
+      }
+      if (path === '/api/mcp/servers') {
+        if (method === 'GET') return json(res, engine.integrations.list());
+        if (origin !== appOrigin || req.headers['x-tonk-mcp'] !== 'manage')
+          return json(res, {error:'Manage integrations in tonk chat.'},403);
+        if (method === 'POST') {
+          const input = await body(req);
+          return json(res, await engine.integrations.connect(input,appOrigin,engine.connectionGuard(input)));
+        }
+        if (method === 'DELETE') {
+          engine.integrations.disconnect((await body(req)).id);
+          return json(res,{ok:true});
+        }
+      }
       if (path === '/api/browser/setup' && method === 'POST') {
         if (!loopbackHost.test(reqHost) || origin !== 'http://' + reqHost || req.headers['x-tonk-setup'] !== 'open')
           return json(res, { error: 'Open Settings on the local tonk desktop.' }, 403);
@@ -69,14 +93,18 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
       }
       if (path === '/api/settings' && method === 'GET') return json(res, engine.store.publicSettings());
       if (path === '/api/settings' && method === 'PUT') { const result = engine.store.saveSettings(await body(req)); engine.changed('settings.updated'); engine.kick(); return json(res, result); }
-      if (path === '/api/conversations' && method === 'POST') return json(res, engine.createConversation(), 201);
+      if (path === '/api/chats/search' && method === 'POST') return json(res, searchChats(engine.store,(await body(req)).query));
+      if (path === '/api/projects' && method === 'POST') return json(res, engine.saveProject(await body(req)), 201);
+      const projectRoute = path.match(/^\/api\/projects\/([\w-]+)$/);
+      if (projectRoute && method === 'PUT') return json(res, engine.saveProject(await body(req),projectRoute[1]));
+      if (path === '/api/conversations' && method === 'POST') return json(res, engine.createConversation((await body(req)).projectId), 201);
       if (path === '/api/chat' && method === 'POST') { const task = engine.createTask(await body(req)); return json(res, task, 202); }
       if (path === '/api/memories' && method === 'POST') { const memory = engine.store.saveMemory(await body(req)); engine.emit('change'); return json(res, memory, 201); }
       const memory = path.match(/^\/api\/memories\/([\w-]+)(\/history)?$/);
       if (memory && method === 'DELETE' && !memory[2]) { const result = engine.store.removeMemory(memory[1]); engine.emit('change'); return json(res, { ok: true, ...result }); }
       if (memory && method === 'GET') return json(res, memory[2] ? engine.store.history(memory[1]) : engine.store.get('memories', memory[1]));
       if (path === '/api/history' && method === 'GET') return json(res, { snapshots: engine.store.history().map(({ revision, title, createdAt }) => ({ hash: revision, message: title, createdAt })) });
-      const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)(?:\/(reply|cancel|resume|files|browser|view))?$/);
+      const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)(?:\/(reply|a2ui|cancel|resume|files|browser|view))?$/);
       if (taskRoute) {
         const [, taskId, action] = taskRoute, task = engine.store.get('tasks', taskId);
         if (!task) return json(res, { error: 'Task not found' }, 404);
@@ -91,7 +119,10 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
             return json(res, await engine.web.view(taskId, await body(req), canControl));
           }
           if (action === 'browser') return json(res, await engine.browserWindow(taskId, (await body(req)).action));
-          if (action === 'reply') engine.reply(taskId, (await body(req)).content);
+          if (action === 'a2ui') {
+            if (origin !== appOrigin || !req.headers['content-type']?.startsWith('application/json')) return json(res, {error:'Same-origin browser required'}, 403);
+            engine.reply(taskId, null, await body(req));
+          } else if (action === 'reply') engine.reply(taskId, (await body(req)).content);
           else if (action === 'cancel') engine.cancel(taskId);
           else if (action === 'resume') engine.resume(taskId);
           else return json(res, { error: 'Unknown task action' }, 404);
@@ -110,8 +141,9 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
       if (path.startsWith('/api/') || path.startsWith('/internal/')) return json(res, { error: 'Not found' }, 404);
       if (method !== 'GET' && method !== 'HEAD') return json(res, { error: 'Method not allowed' }, 405);
       const filename = path === '/' ? 'index.html' : path.slice(1);
-      if (!['index.html', 'app.js', 'theme.js', 'styles.css', 'tank.svg'].includes(filename)) return json(res, { error: 'Not found' }, 404);
-      const data = await readFile(join(project, 'public', filename));
+      if (!['index.html', 'app.js', 'connections.js', 'a2ui.js', 'projects.js', 'settings.js', 'search.js', 'messages.js', 'marked.js', 'theme.js', 'styles.css', 'tank.svg'].includes(filename)) return json(res, { error: 'Not found' }, 404);
+      const source = filename === 'marked.js' ? fileURLToPath(import.meta.resolve('marked')) : join(project,'public',filename);
+      const data = await readFile(source);
       res.writeHead(200, { 'content-type': MIME[extname(filename)] || 'application/octet-stream', 'cache-control': 'no-cache', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" });
       res.end(method === 'HEAD' ? undefined : data);
     } catch (error) { if (!res.headersSent) json(res, { error: engine.redact(error.message) }, error.code === 'ENOENT' ? 404 : 400); else res.end(); }

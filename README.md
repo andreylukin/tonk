@@ -2,7 +2,7 @@
 
 **A little tank, a lot of follow-through.** A local personal agent with a simple chat interface, durable background tasks, a Bash-only model interface, and memory you can inspect in Git.
 
-![The tonk chat interface](docs/tonk-chat.jpg)
+![Example project chat with a trip picker, day slider and preview action](docs/tonk-chat.jpg)
 
 ## Run
 
@@ -15,11 +15,59 @@ bash scripts/build-mcpfs.sh
 npm start
 ```
 
-Open **http://localhost:3210**, then **Connect model** or **Settings**. Enter your provider, model ID, and API key. OpenAI, Anthropic, and OpenAI-compatible endpoints are supported. A local compatible endpoint can be keyless. Choose a model that supports tool calling; browser screenshots also require vision support.
+Open **http://localhost:3210**, then **Connect model** or **Settings**. Choose a provider, review the suggested model ID and enter your API key. Changing the provider or endpoint removes the old saved key. Environment-managed keys require configuration changes on the host. OpenAI, Anthropic, and OpenAI-compatible endpoints are supported. A local compatible endpoint can be keyless. Choose a model that supports tool calling; browser screenshots also require vision support.
 
 No model key is included. The production app has no simulated agent or canned answers. Tests inject deterministic model fixtures, explicitly in test code.
 
 The service must remain running for background and scheduled work. The chat page can be closed. Data defaults to `.tonk/` beside this README; restart with the same directory to resume pending questions and schedules.
+
+### Start a project
+
+1. Choose **Projects → New project**. Give it a name. You can start chatting immediately.
+2. Optionally add instructions such as “Use trains, show prices in yen and keep afternoons free.” Open **Reference notes** to paste background or import a UTF-8 text or Markdown file. The editor accepts up to 3,000 characters of instructions and 12,000 characters of notes. Check the text for secrets before saving.
+3. Select **Create project**. The new chat opens in the project. The top-right **+** starts another chat with the same project context. The **+** inside the composer opens chat tools.
+4. Select the project name to browse its chats or edit the project. Choose **Projects** from navigation for other projects and **Personal chats**.
+
+Close the editor or press Escape to leave a draft in the current tab. Reopen the same editor to resume it, or choose **Discard draft**. Tonk also keeps unsent messages and scheduled times separate for each chat in that tab.
+
+Each new task receives the project's name, instructions and reference notes. Editing applies to future requests. Running, scheduled and delegated work retains the original context. Earlier conversations in the project are separate. **Projects share workspace memory, browser accounts and connections.** Use separate data directories if you need isolation. Saved tasks can retain prior versions of project material.
+
+The navigation drawer has a search button beside **Recent**. Use **Ctrl/⌘ + Shift + F** to find messages, chat titles and project names. The first 40 matching conversations are shown. Use the arrow keys and Enter to open a result. Search excludes reference notes, task transcripts and tool outputs unless they appear in a chat message.
+
+### Interactive chat with A2UI
+
+Try “Compare two weekend trips in tabs, give me a slider for the number of days, then let me pick a trip.” A tool-capable model can compose an interactive response for any task. Whether it does so depends on the model and the request. Changing a bound control updates the display locally. Selecting an action sends its declared context back to the waiting task. The current tab remembers unsent changes and the selected tab on a pending card across chat switches and reloads. Tonk clears those drafts when it receives an update that closes or replaces the card. Keep credentials out of chat and interactive cards.
+
+The guest command `tonk a2ui JSON` accepts [A2UI v0.9](https://a2ui.org/) messages individually or in a JSON array. It runs through the same task bridge as the other commands. Each task can create one surface, update components by ID, change data, and delete or replace the surface. Use a single batch to create a complete tree rooted at `root`. A button pauses the task until the user acts. A surface without buttons is display-only.
+
+Tonk uses `@a2ui/web_core` and a local renderer for a subset of the basic catalog. It supports Column, Row, List, Card, Tabs, Divider, Text, Button, Slider, TextField, CheckBox, ChoicePicker and DateTimeInput. Use simple top-level paths such as `/days` for bindings. The renderer excludes remote media, HTML, model-defined functions and links. Each action is checked against the current task, surface revision, button and declared bindings. See [the multi-turn example](test/a2ui.test.mjs).
+
+**Keep passwords, API keys and sign-in codes out of generated controls.** Submitted values can enter the conversation history and model context. Use Settings or the provider’s own sign-in page for credentials.
+
+### Connect Parallel in chat
+
+Send **Connect Parallel** in chat, then select **Connect Parallel** on the message. Use **Connect Parallel Task** for longer research jobs. These standalone requests work without a model key. If a longer request needs access, the agent can pause and show the same card.
+
+When Parallel needs approval, Chrome takes you to the provider in the same tab. Check the account and permissions there. Tonk returns to the original chat, restores the draft and resumes the waiting task automatically. There is no confirmation message to type. If you decline, the card stays available for a retry. **Cancel** stops that task. Never enter passwords or verification codes into chat.
+
+Sign-in works from the browser you're already using, even when the task browser is headless. It needs a reachable tonk origin and the same running server for the entire flow. The OAuth callback is `/oauth/mcp/callback`. For an HTTPS reverse proxy, set `TONK_HOST` to the exact public host including its nonstandard port if applicable, preserve that Host header and restrict access to the workspace. The proxy should exclude callback query strings from logs. Restarting during authorization or waiting more than ten minutes requires a new sign-in.
+
+**All tasks in the workspace can use connected tools.** Only connect trusted services. Tool arguments go to the server. Tool results may enter transcripts and model context. Remote calls can change data or incur charges. Choose **+ → Connections** in the composer, then **Disconnect** to delete tonk's local connection. To revoke the grant at the provider, use its account settings. To reconnect, disconnect and connect again.
+
+For another server send `/connect research` (replace `research` with a lowercase name) and enter its public HTTPS Streamable HTTP MCP endpoint on the card. Supply the trusted OAuth origin if the provider uses a separate authorization server. Supported servers offer public tools or OAuth authorization code with PKCE and dynamic client registration. Do not put credentials in URLs. This flow does not launch local processes or support static API keys. In restricted environments allow outbound HTTPS to the server and its OAuth endpoints. Parallel presets use `search-mcp.parallel.ai/mcp` and `task-mcp.parallel.ai/mcp`.
+
+The guest discovers and invokes tools through the existing MCPFS mount at `/mcp/tools/mcp`, or the direct host bridge when MCPFS is unavailable. Example guest commands follow.
+
+```sh
+tonk mcp list
+# If absent, request consent and wait for automatic resumption.
+tonk mcp connect parallel
+tonk mcp tools parallel
+# Use a name and arguments from the server's current tool schema.
+tonk mcp call SERVER TOOL '{"query":"example"}'
+```
+
+The host keeps OAuth registrations and tokens in `.tonk/mcp-servers.json` with mode 0600. This file is not encrypted. Protect the data directory and its backups. The guest never needs the OAuth code or token to make calls.
 
 ### Enable browsing
 
@@ -54,7 +102,7 @@ Chrome uses one persistent profile in `.tonk/browser/shared/` per data directory
 
 ### Watch or help a task
 
-Open **Work**, find the task and select **View Chrome**. The viewer requests frames only while open. It works with headless Chromium too. While tonk waits for an answer, choose **Take control**, check the displayed site origin, and click, type or scroll directly in the page. Press Escape to close the viewer. Reply to the task to resume the agent. Navigation ends manual control until you opt in again. The viewer forwards individual keys to the host and supports basic text input. Use the native window for complex shortcuts, clipboard, passkeys or a site that needs desktop integration.
+Select **View Chrome** beside a browser question in chat, or open **Work** and select it on the task. The viewer requests frames only while open. It works with headless Chromium too. While tonk waits for an answer, choose **Take control**, check the displayed site origin, and click, type or scroll directly in the page. Press Escape to close the viewer. Reply to the task to resume the agent. Navigation ends manual control until you opt in again. The viewer forwards individual keys to the host and supports basic text input. Use the native window for complex shortcuts, clipboard, passkeys or a site that needs desktop integration.
 
 In window mode **Show browser** focuses that task’s tab. **Minimize browser** affects the shared window. The browser remains open across questions while the service runs. A service restart loses live tabs and unsaved forms. Check the current account and state before continuing.
 
@@ -99,7 +147,7 @@ Keep credentials out of prompts and commands. Browser output can enter task hist
 - “Ask me which day works, then save a plan after I answer.”
 - “Delegate two independent approaches to organizing my notes, compare them, and write a recommendation.”
 - “Open https://example.com and describe the page.”
-- Use **Schedule** in the composer to schedule a task.
+- Use **+ → Schedule** in the composer to choose a future start time. Remove the schedule with **×** to send immediately.
 
 Generated files can be downloaded from task details. Tasks show live command records and separate verification evidence. Memory can be searched, edited, and removed in the UI.
 
@@ -107,7 +155,7 @@ Generated files can be downloaded from task details. Tasks show live command rec
 
 Dark mode is on by default. Toggle it in **Settings**. The choice stays in this browser. **Advanced settings** contains worker limits and installed capabilities.
 
-Start in Chat, then use **Work** to review questions, active tasks, and completed results. **Needs you** brings questions, failures, and interrupted tasks to the front. Conversation activity stays beside the conversation it belongs to, and the composer keeps separate drafts when you switch conversations.
+Open the navigation menu and choose **Work** to review questions, active tasks, and completed results. **Needs you** brings questions, failures, and interrupted tasks to the front. Open the top-right panel for conversation activity. The composer keeps separate drafts per chat in tab storage. Reloading that tab restores the draft, including an unsent schedule. The Stop action cancels ongoing work and cannot reverse earlier external actions.
 
 The message box supports normal text copy, cut, paste, and Undo. **Command+Backspace** clears the whole chat draft; other fields retain their normal editing shortcuts. Each chat message has a **Copy** action for its original text, including code and line breaks. Background task updates preserve text selections in unchanged messages.
 
@@ -256,12 +304,14 @@ For backups, stop the service and copy the entire configured data directory. Mem
 npm test
 npm run test:wasm
 npm run test:browser
+npm run test:accessibility
 npm run test:bombadil
 ```
 
 - `npm test`: provider serialization, context/tool ordering, guest execution, real Git contents, durable task transitions, scheduling, recovery, HTTP+CLI integration, verification, artifact download, and local HTTP boundaries.
 - `test:wasm`: a real Unkernel guest runs Bash, calls the host bridge, reads mounted memory/history, changes a durable file, and checks Git revisions.
 - `test:browser`: desktop/mobile UI workflow using a clearly labeled deterministic test model. Requires an installed browser. It checks settings, chat, real Bash/files/Git, memory editing/search, history, and resuming a question.
+- `test:accessibility` checks 30 desktop and phone states with axe-core and layout assertions.
 - `test:bombadil` runs six randomized browser scenarios with [Antithesis Bombadil](https://github.com/antithesishq/bombadil) on isolated local data. See [validation](VALIDATION.md) for trace inspection and replay.
 - `TONK_TEST_UNKERNEL=1 npm test` also includes the optional real-WASM cancellation/recovery test.
 
@@ -278,7 +328,10 @@ No paid provider inference or real third-party account action is part of the det
 | `src/model.mjs` | Provider adapters, prompt, context compaction, image payloads. |
 | `src/web.mjs` | Web retrieval, search, browser sessions and screenshots. |
 | `bin/` | Shell-facing `tonk` commands and app launcher. |
-| `public/` | Buildless, dependency-free chat interface. |
+| `src/projects.mjs` | Project setup, context and conversation search. |
+| `src/a2ui.mjs` | A2UI surface and action validation. |
+| `src/integrations.mjs` | Remote MCP connections, provider authorization and tool calls. |
+| `public/` | Browser UI with local modules, Markdown tokens and A2UI controls. |
 | `test/`, `scripts/` | Deterministic integration tests and runtime/browser smoke tests. |
 
 Project inspirations: [FreeHand](https://github.com/microsoft/FreeHand), [Unkernel](https://github.com/pithings/unkernel), and the personal-agent interaction pattern of [Instinct](https://instinct.com/). This is an independent implementation, not an official integration with those products.

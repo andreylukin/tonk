@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
+import { catalogId, updateSurface } from '../src/a2ui.mjs';
 import { WebTools } from '../src/web.mjs';
 import { createApp } from '../src/server.mjs';
 
@@ -32,7 +33,14 @@ if (process.env.TONK_CHROMIUM_PATH) env.CHROME = process.env.TONK_CHROMIUM_PATH;
 
 function seed(engine) {
   const {store} = engine;
-  const conversationId = engine.state().conversationId;
+  const prior = engine.createConversation();
+  const {conversation,project} = engine.saveProject({name:'Weekend trips',instructions:'Use public transit.'});
+  const conversationId = conversation.id;
+  store.patch('conversations',conversationId,{title:'Travel plans'});
+  store.message(conversationId,'assistant','## Previous trips\n\n- Train options\n- Seaside walks');
+  // Keep the populated chat as the default, with an earlier project chat for switching.
+  store.patch('conversations',prior.id,{title:'Train research',projectId:project.id});
+  store.message(prior.id,'assistant','Research notes from the previous trip.');
   store.saveSettings({ provider:'compatible',model:'offline-fixture',apiKey:'tonk-test-secret-do-not-display' });
   store.saveMemory({title:'Window seat',content:'Prefer the quiet carriage.',tags:['travel']});
   store.saveMemory({title:'日本語 ☕',content:'Tea & coffee <draft>',tags:['drinks']});
@@ -46,7 +54,22 @@ function seed(engine) {
     const task = engine.createTask({conversationId,content});
     store.patch('tasks',task.id,{status,...extra});
   }
-  engine.createConversation();
+  const surfaceId = 'travel';
+  const surface = updateSurface(null,JSON.stringify([
+    {version:'v0.9',createSurface:{surfaceId,catalogId}},
+    {version:'v0.9',updateComponents:{surfaceId,components:[
+      {id:'root',component:'Column',children:['views','train','action']},
+      {id:'views',component:'Tabs',tabs:[{title:'Day trip',child:'day'},{title:'Weekend',child:'weekend'}]},
+      {id:'day',component:'Text',text:'Return on Saturday'},
+      {id:'weekend',component:'Text',text:'Stay overnight'},
+      {id:'train',component:'CheckBox',label:'Travel by train',value:{path:'/train'}},
+      {id:'action',component:'Button',child:'text',action:{event:{name:'preview',context:{train:{path:'/train'}}}}},
+      {id:'text',component:'Text',text:'Preview itinerary'}
+    ]}}
+  ]));
+  const trip = engine.createTask({conversationId,content:'Plan my trip'});
+  store.patch('tasks',trip.id,{status:'waiting',question:'Plan my trip',waitReason:'a2ui',surface});
+  store.message(conversationId,'assistant','Plan my trip',trip.id,surface.revision);
 }
 
 // A successful CLI exit alone cannot distinguish an exercised UI from a blank page.
@@ -84,6 +107,7 @@ async function run(scenario) {
     // Random settings clicks must never open a desktop window.
     const web = new WebTools({dataDir, setupLauncher: null});
     app = await createApp({dataDir, web, port:0, model:async()=>({text:'Local fixture reply',toolCalls:[]})});
+    app.engine.integrations.request = async () => { throw new Error('Offline exploration'); };
     if (scenario !== 'empty') seed(app.engine);
     await mkdir('test-results',{recursive:true});
     const output = await mkdtemp('test-results/bombadil-' + scenario + '-');

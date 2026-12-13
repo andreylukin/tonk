@@ -1,3 +1,4 @@
+import { modelEndpoint } from './model.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync, existsSync, chmodSync, unlinkSync } from 'node:fs';
@@ -6,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 
 export const now = () => new Date().toISOString();
 export const id = () => randomUUID();
-const TABLES = new Set(['conversations', 'messages', 'tasks', 'memories', 'commands', 'events']);
+const TABLES = new Set(['projects', 'conversations', 'messages', 'tasks', 'memories', 'commands', 'events']);
 export function atomicWrite(path, content) {
   const temp = `${path}.${randomUUID()}.tmp`;
   writeFileSync(temp, content, { mode: 0o600 });
@@ -49,7 +50,7 @@ export class Store {
   delete(table, key) { this.db.prepare(`DELETE FROM ${this.table(table)} WHERE id=?`).run(key); }
   transaction(fn) { this.db.exec('BEGIN IMMEDIATE'); try { const result = fn(); this.db.exec('COMMIT'); return result; } catch (error) { this.db.exec('ROLLBACK'); throw error; } }
   event(type, taskId = null, detail = {}) { return this.put('events', { id: id(), type, taskId, detail, createdAt: now() }); }
-  message(conversationId, role, content, taskId = null) { return this.put('messages', { id: id(), conversationId, role, content, taskId, createdAt: now() }); }
+  message(conversationId, role, content, taskId = null, surfaceRevision) { return this.put('messages', { ...(surfaceRevision ? { surfaceRevision } : {}), id: id(), conversationId, role, content, taskId, createdAt: now() }); }
   git(args) { const env = Object.fromEntries(['PATH', 'LANG', 'LC_ALL', 'SystemRoot'].filter(k => process.env[k]).map(k => [k, process.env[k]])); return execFileSync('git', ['-C', this.memoryDir, ...args], { env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 }).trim(); }
   writeMemoryFile(memory) { atomicWrite(join(this.memoryDir, `${memory.id}.json`), JSON.stringify(memory, null, 2) + '\n'); }
   commitMemory(message) {
@@ -96,14 +97,21 @@ export class Store {
   }
   publicSettings() { const { apiKey, ...safe } = this.settings(); return { ...safe, hasApiKey: !!apiKey, keyFromEnvironment: !!process.env.TONK_API_KEY }; }
   saveSettings(input) {
-    const settings = this.settings();
+    const previous = this.settings();
+    const settings = { ...previous };
     for (const field of ['provider', 'model', 'baseUrl', 'backend']) if (input[field] !== undefined) settings[field] = String(input[field]).trim();
     if (!['openai', 'anthropic', 'compatible'].includes(settings.provider)) throw new Error('Unsupported provider');
     if (settings.backend !== 'unkernel') throw new Error('Unsupported worker backend');
     if (input.maxWorkers !== undefined) settings.maxWorkers = Math.max(1, Math.min(8, Math.floor(Number(input.maxWorkers) || 3)));
+    if (settings.provider !== previous.provider && input.baseUrl === undefined) settings.baseUrl = '';
+    if (settings.baseUrl) modelEndpoint(settings);
+    const destinationChanged = settings.provider !== previous.provider ||
+      settings.baseUrl.replace(/\/+$/, '') !== previous.baseUrl.replace(/\/+$/, '');
+    if (destinationChanged && process.env.TONK_API_KEY)
+      throw new Error('Change the environment key and provider together before switching endpoints.');
+    if (destinationChanged) delete settings.apiKey;
     if (typeof input.apiKey === 'string' && input.apiKey.trim()) settings.apiKey = input.apiKey.trim();
     if (input.clearApiKey) delete settings.apiKey;
-    if (settings.baseUrl && !/^https?:\/\//.test(settings.baseUrl)) throw new Error('API URL must start with http:// or https://');
     const disk = { ...settings };
     if (process.env.TONK_API_KEY) delete disk.apiKey;
     atomicWrite(join(this.dataDir, 'settings.json'), JSON.stringify(disk, null, 2));

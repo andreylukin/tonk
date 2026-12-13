@@ -67,7 +67,7 @@ try {
       };
       return {
         scheme:getComputedStyle(document.documentElement).colorScheme,
-        ratios:[contrast('.welcome h1','html'), contrast('#schedule-button','#chat-form'),
+        ratios:[contrast('.welcome h1','html'), contrast('#more-tools','#chat-form'),
           contrast('#message-input','#chat-form','::placeholder'),contrast('#connect-model','#connect-model')]
       };
     });
@@ -96,6 +96,7 @@ try {
   await page.setViewportSize({width: 1440, height: 960});
   await page.fill('#message-input', 'Keep this draft through setup');
   await page.click('#connect-model');
+  await page.click('#browser-accounts summary');
   await page.click('#browser-setup');
   await page.locator('#browser-setup-status').filter({hasText:'lock your password manager'}).waitFor();
   assert.equal(await page.isDisabled('#browser-setup'), true);
@@ -115,7 +116,13 @@ try {
   await page.locator('#send-button').waitFor();
   assert.equal(await page.inputValue('#message-input'), 'Keep this draft through setup');
   assert.equal(await page.locator('.starter-card').first().isVisible(), false);
+  await page.click('#more-tools');
+  assert.equal(await page.locator('.starter-card').first().isVisible(), false, 'Starters must not overwrite a draft');
+  await page.keyboard.press('Escape');
+  await page.locator('#chat-tools').waitFor({ state:'hidden' });
+  assert.equal(await page.inputValue('#message-input'), 'Keep this draft through setup');
   await page.fill('#message-input', '');
+  await page.click('#more-tools');
   await page.locator('.starter-card').first().click();
   assert.ok(await page.inputValue('#message-input'));
   assert.equal(await page.locator('.starter-card').first().isVisible(), false);
@@ -173,6 +180,7 @@ try {
   app.engine.store.patch('tasks', initialTask.id, { status: 'completed' }); app.engine.emit('change');
   await page.locator('#chat-messages .working-line').waitFor({ state: 'hidden' });
 
+  await page.click('#mobile-menu');
   await page.click('[data-view="memory"]');
   await page.locator('#memory-list').getByText('Packing preference', { exact: true }).waitFor();
   await page.click('#add-memory');
@@ -182,16 +190,35 @@ try {
   await page.locator('#memory-list').getByText('Testing preference', { exact: true }).waitFor();
   await page.fill('#memory-search', 'travel');
   assert.equal(await page.locator('#memory-list').getByText('Testing preference', { exact: true }).count(), 0);
+  await page.click('#mobile-menu');
   await page.click('[data-view="history"]');
   await page.locator('#snapshot-list .snapshot-card, #snapshot-list .snapshot-item').first().waitFor();
+  await page.click('#mobile-menu');
   await page.click('[data-view="chat"]');
 
   // Drafts and schedules must stay attached to their conversation.
+  await page.setViewportSize({width:740,height:364});
   await page.fill('#message-input', 'Unsent packing note');
+  await page.click('#more-tools');
+  await page.click('#mcp-toggle');
+  await page.click('#mcp-custom summary');
+  await page.locator('#mcp-add').scrollIntoViewIfNeeded();
+  await page.locator('#send-button').click({trial:true});
+  await page.keyboard.press('Escape');
+  await page.locator('#chat-tools').waitFor({ state:'hidden' });
+  await page.setViewportSize({width:1440,height:960});
+  await page.click('#more-tools');
   await page.click('#schedule-button');
+  await page.click('#send-button');
+  assert.equal(await page.inputValue('#message-input'),'Unsent packing note');
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'schedule-input');
   const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
   const scheduled = new Date(+tomorrow - tomorrow.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   await page.fill('#schedule-input', scheduled);
+  await page.click('#more-tools');
+  await page.click('#schedule-button');
+  assert.equal(await page.locator('#schedule-input').isVisible(),true,'A scheduled time must stay visible');
+  assert.equal(await page.inputValue('#schedule-input'),scheduled);
   // Hold back state refreshes so a fast SSE response cannot hide the selection race.
   const gate = Promise.withResolvers();
   const delayRefresh = async route => { await gate.promise; await route.continue(); };
@@ -199,7 +226,7 @@ try {
   try {
     const [response] = await Promise.all([
       page.waitForResponse(r => r.url().endsWith('/api/conversations') && r.request().method() === 'POST'),
-      page.click('#new-chat')
+      page.click('#quick-chat')
     ]);
     const created = await response.json();
     await page.waitForFunction(id => localStorage.getItem('tonk.conversation') === id, created.id);
@@ -209,24 +236,32 @@ try {
     gate.resolve();
     await page.unrouteAll({behavior: 'wait'});
   }
-  await page.locator('#conversation-list .conversation-item.active').filter({ hasText: 'New conversation' }).waitFor();
+  await page.locator('#conversation-list .conversation-item.active').filter({ hasText: 'New conversation' }).waitFor({state:'attached'});
   assert.equal(await page.inputValue('#message-input'), '', 'A new conversation must start with its own empty draft');
   assert.equal(await page.inputValue('#schedule-input'), '', 'A new conversation must not inherit another conversation’s schedule');
   await page.fill('#message-input', 'Unsent second draft');
   const firstConversation = page.locator('#conversation-list .conversation-item').filter({ hasText: 'Make a tiny packing plan' });
-  const secondConversation = page.locator('#conversation-list .conversation-item').filter({ hasText: 'New conversation' });
+  const secondId = await page.locator('.conversation-item.active').getAttribute('data-conversation');
+  const secondConversation = page.locator('#conversation-list [data-conversation="'+secondId+'"]');
+  await page.click('#mobile-menu');
   await firstConversation.click();
   assert.equal(await page.inputValue('#message-input'), 'Unsent packing note');
   assert.equal(await page.inputValue('#schedule-input'), scheduled);
+  await page.click('#mobile-menu');
+  assert.equal(await secondConversation.textContent(),'Draft · Unsent second draft');
   await secondConversation.click();
   assert.equal(await page.inputValue('#message-input'), 'Unsent second draft');
   assert.equal(await page.inputValue('#schedule-input'), '');
   await page.click('#message-input');
   await page.keyboard.press('Meta+Backspace');
+  await page.click('#mobile-menu');
   await firstConversation.click();
   assert.equal(await page.inputValue('#message-input'), 'Unsent packing note');
+  await page.click('#mobile-menu');
+  assert.equal(await secondConversation.textContent(),'New conversation');
   await secondConversation.click();
   assert.equal(await page.inputValue('#message-input'), '', 'A cleared draft must stay empty after changing conversations');
+  await page.click('#mobile-menu');
   await firstConversation.click();
   await page.fill('#message-input', '');
   await page.click('#clear-schedule');
@@ -237,6 +272,7 @@ try {
   const questionTask = app.engine.store.list('tasks').find(task => task.prompt === 'Ask me which day works');
 
   // Choosing New task must not submit the new request as an answer.
+  await page.click('#mobile-menu');
   await page.click('[data-view="tasks"]');
   await page.click('#new-task');
   await page.locator('#reply-context').waitFor({ state: 'hidden' });

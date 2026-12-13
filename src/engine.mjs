@@ -1,3 +1,7 @@
+import { createChat, saveProject, withProject } from './projects.mjs';
+import { updateSurface, acceptAction } from './a2ui.mjs';
+import { connectionShortcut } from '../public/connections.js';
+import { Integrations } from './integrations.mjs';
 import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -8,6 +12,8 @@ import { Runtime } from './runtime.mjs';
 import { complete, compactContext, buildSystemPrompt } from './model.mjs';
 import { WebTools } from './web.mjs';
 
+const mcpLabel = server => server === 'parallel' ? 'Parallel Search' : server === 'parallel-task' ? 'Parallel Task' : server;
+const mcpQuestion = server => 'Connect ' + mcpLabel(server) + ' to this workspace?';
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 const MAX_ACTIONS = 100;
 const text = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -16,6 +22,7 @@ export class Engine extends EventEmitter {
   constructor({ dataDir, model = complete, runtime, web } = {}) {
     super();
     this.store = new Store(dataDir);
+    this.integrations = new Integrations(this.store.dataDir, () => this.emit('change'));
     this.model = model;
     this.active = new Map();
     this.tokens = new Map();
@@ -33,31 +40,53 @@ export class Engine extends EventEmitter {
     this.wakeParents();
   }
   changed(type, taskId = null, detail = {}) { this.store.event(type, taskId, detail); this.emit('change'); }
-  createConversation() { const c = this.store.put('conversations', { id: id(), title: 'New conversation', createdAt: now() }); this.emit('change'); return c; }
+  createConversation(projectId = null) {
+    const chat = createChat(this.store,projectId);
+    this.emit('change');
+    return chat;
+  }
+  saveProject(input,projectId) {
+    const result = this.store.transaction(()=>saveProject(this.store,input,projectId));
+    this.emit('change');
+    return result;
+  }
   createTask({ conversationId, content, parentId = null, scheduledAt = null }) {
     const conversation = this.store.get('conversations', conversationId);
     if (!conversation) throw new Error('Conversation not found');
     if (typeof content !== 'string' || !content.trim() || content.length > 100000) throw new Error('Enter a message of up to 100,000 characters');
     if (scheduledAt && (!Number.isFinite(Date.parse(scheduledAt)) || Date.parse(scheduledAt) <= Date.now())) throw new Error('Choose a future date and time');
     const parent = parentId ? this.store.get('tasks', parentId) : null;
-    if (parentId && !parent) throw new Error('Parent task not found');
+    if (parentId && (!parent || parent.conversationId !== conversationId)) throw new Error('Parent task not found');
     if (this.store.list('tasks', t => !TERMINAL.has(t.status)).length >= 100) throw new Error('There are already 100 open tasks. Finish or cancel some work first.');
     const taskId = id();
     const prior = !parentId ? this.store.list('messages', m => m.conversationId === conversationId).slice(-20).map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })) : [];
     const task = { id: taskId, conversationId, parentId, rootId: parent?.rootId || taskId, title: content.trim().slice(0, 80), prompt: content.trim(), status: 'queued', result: null, error: null, question: null, waitReason: null, waitRequest: null, awaitedIds: [], scheduledAt, scheduledFor: scheduledAt, createdAt: now(), updatedAt: now(), transcript: [...prior, { role: 'user', content: content.trim() }], evidence: [], actionCount: 0, actionBudget: MAX_ACTIONS, verification: 'unchecked' };
+    const project = parent ? parent.project : conversation.projectId && this.store.get('projects',conversation.projectId);
+    if (project) task.project = project;
+    // A standalone connect request works even before a model is configured.
+    const shortcut = !parentId && !scheduledAt && connectionShortcut(content);
+    if (shortcut) {
+      const server = shortcut;
+      const connected = this.integrations.servers.has(server);
+      Object.assign(task, { connectionOnly:true, status:connected?'completed':'waiting',
+        result:connected ? mcpLabel(server) + ' is already connected.' : null,
+        waitReason:connected?null:'integration', question:connected?null:mcpQuestion(server),
+        connection:connected?null:{server,nonce:id()} });
+    }
     this.store.transaction(() => {
       this.store.put('tasks', task);
       if (!parentId) {
         this.store.message(conversationId, 'user', content.trim(), taskId);
-        if (conversation.title === 'New conversation') this.store.patch('conversations', conversationId, { title: content.trim().slice(0, 42) });
+        this.store.patch('conversations', conversationId, { title: conversation.title === 'New conversation' ? content.trim().slice(0, 42) : conversation.title });
       }
+      if (shortcut) this.store.message(conversationId,'assistant',task.question || task.result,taskId);
       this.store.event('task.created', taskId, { title: task.title, parentId, scheduledAt });
     });
     this.store.saveTranscript(task);
     this.emit('change'); this.kick();
     return this.publicTask(task);
   }
-  publicTask(task) { if (!task) return null; const { transcript, waitRequest, ...safe } = task; return { ...safe, browser: TERMINAL.has(task.status) ? null : this.web.state?.(task.id) || null }; }
+  publicTask(task) { if (!task) return null; const { transcript, waitRequest, project, ...safe } = task; return { ...safe, browser: TERMINAL.has(task.status) ? null : this.web.state?.(task.id) || null }; }
   async browserWindow(taskId, action) {
     const task = this.store.get('tasks', taskId);
     if (!task || TERMINAL.has(task.status)) throw new Error('This task has no active browser window.');
@@ -68,10 +97,10 @@ export class Engine extends EventEmitter {
   capabilities() { return { ...this.runtime.capabilities(), browser: this.web.available(), browserSetup: this.web.setupStatus?.() ?? 'missing', configured: !!(this.store.settings().model && (this.store.settings().apiKey || this.store.settings().provider === 'compatible')) }; }
   state(conversationId) {
     const conversations = this.store.list('conversations');
-    conversationId ||= conversations.at(-1)?.id;
+    if (!conversations.some(c=>c.id===conversationId)) conversationId = conversations.at(-1)?.id;
     const tasks = this.store.list('tasks');
     const memories = this.store.list('memories');
-    return { conversations, conversationId, messages: this.store.list('messages', m => m.conversationId === conversationId), tasks: tasks.map(t => this.publicTask(t)).reverse(), memories: memories.reverse(), events: this.store.list('events').slice(-150).reverse(), settings: this.store.publicSettings(), capabilities: this.capabilities(), stats: { running: tasks.filter(t => t.status === 'running').length, waiting: tasks.filter(t => t.status === 'waiting').length, memoryCount: memories.length } };
+    return { projects:this.store.list('projects'), integrations:this.integrations.list(), conversations, conversationId, messages: this.store.list('messages', m => m.conversationId === conversationId), tasks: tasks.map(t => this.publicTask(t)).reverse(), memories: memories.reverse(), events: this.store.list('events').slice(-150).reverse(), settings: this.store.publicSettings(), capabilities: this.capabilities(), stats: { running: tasks.filter(t => t.status === 'running').length, waiting: tasks.filter(t => t.status === 'waiting').length, memoryCount: memories.length } };
   }
   kick() { if (!this.closed) queueMicrotask(() => this.drain()); }
   drain() {
@@ -107,7 +136,7 @@ export class Engine extends EventEmitter {
         const settings = this.store.settings();
         const historyPath = `/agent/history/${taskId}.json`;
         const messages = compactContext(task.transcript, { maxChars: 60000, keepRecent: 12, historyPath });
-        const response = await this.model({ settings, messages, system: buildSystemPrompt({ task: this.publicTask(task), memoryDir: '/agent/memory', workspaceDir: '/workspace', historyPath }), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180000)]) });
+        const response = await this.model({ settings, messages:withProject(messages,task.project), system: buildSystemPrompt({ task: this.publicTask(task), memoryDir: '/agent/memory', workspaceDir: '/workspace', historyPath }), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180000)]) });
         if (controller.signal.aborted || this.closed) break;
         task = this.store.get('tasks', taskId);
         const transcript = [...task.transcript, { role: 'assistant', content: response.text || '', ...(response.toolCalls?.length ? { toolCalls: response.toolCalls } : {}) }];
@@ -204,13 +233,48 @@ export class Engine extends EventEmitter {
       await this.runtime.discardCheckpoint?.(taskId);
       return;
     }
-    const task = this.store.patch('tasks', taskId, { status: 'waiting', waitReason: request.type, question: request.question || null, awaitedIds: request.ids || [], waitRequest: null });
-    if (request.question) this.store.message(task.conversationId, 'assistant', request.question, taskId);
+    const task = this.store.patch('tasks', taskId, { status: 'waiting', waitReason: request.type, surface: request.surface ?? this.store.get('tasks', taskId).surface, connection: request.connection || null, question: request.question || null, awaitedIds: request.ids || [], waitRequest: null });
+    if (request.question) this.store.message(task.conversationId, 'assistant', request.question, taskId, request.surface?.revision);
     this.changed('task.waiting', taskId, { reason: request.type, question: request.question });
   }
-  reply(taskId, content) {
+  // Bind a grant to one particular wait. Recheck after the provider round trip.
+  connectionGuard({taskId, nonce, id:server}) {
+    if (!taskId) return;
+    const waiting = () => {
+      const task = this.store.get('tasks',taskId);
+      if (task?.status !== 'waiting' || task.waitReason !== 'integration' ||
+          task.connection?.server !== server || task.connection.nonce !== nonce)
+        throw new Error('This connection request is no longer active.');
+      return task;
+    };
+    waiting();
+    return {validate:waiting, resume:() => {
+      const task = waiting();
+      const message = mcpLabel(server) + ' connected.';
+      this.store.transaction(() => {
+        const prompt = this.store.list('messages',m => m.taskId === taskId && m.content === task.question && m.role === 'assistant').at(-1);
+        if (prompt) this.store.patch('messages',prompt.id,{content:message});
+        this.store.patch('tasks',taskId,{status:task.connectionOnly?'completed':'queued',
+          waitReason:null,question:null,connection:null,result:task.connectionOnly?message:null,
+          transcript:[...task.transcript,{role:'user',content:'[Tonk connection event] '+message+' Continue the original request within its authorized scope.'}]});
+        this.store.event('integration.connected',taskId,{server});
+      });
+      this.emit('change');
+      this.kick();
+    }};
+  }
+
+  reply(taskId, content, submission) {
     const task = this.store.get('tasks', taskId);
-    if (!task || task.status !== 'waiting' || !['question', 'budget'].includes(task.waitReason)) throw new Error('This task is not waiting for an answer');
+    let summary, surface = task?.surface;
+    if (submission !== undefined) {
+      if (task?.status !== 'waiting' || task.waitReason !== 'a2ui' || !surface || surface.revision !== submission?.revision)
+        throw new Error('This surface is no longer active');
+      const action = acceptAction(surface, submission.message);
+      content = action.content;
+      summary = action.summary;
+      surface = { ...surface, data: action.data };
+    } else if (!task || task.status !== 'waiting' || !['question', 'budget'].includes(task.waitReason)) throw new Error('This task is not waiting for an answer');
     if (typeof content !== 'string' || !content.trim() || content.length > 100000) throw new Error('Enter an answer');
     if (task.waitReason === 'budget' && !/^(?:yes|continue|go|resume|proceed|ok|okay|sure)\b/i.test(content.trim())) {
       this.store.message(task.conversationId, 'user', content, taskId);
@@ -218,8 +282,8 @@ export class Engine extends EventEmitter {
     }
     this.store.transaction(() => {
       if (task.waitReason === 'budget') { const root = this.store.get('tasks', task.rootId); this.store.patch('tasks', root.id, { actionBudget: (root.actionBudget || MAX_ACTIONS) + MAX_ACTIONS }); }
-      this.store.patch('tasks', taskId, { status: 'queued', question: null, waitReason: null, transcript: [...task.transcript, { role: 'user', content }] });
-      this.store.message(task.conversationId, 'user', content, taskId);
+      this.store.patch('tasks', taskId, { status: 'queued', surface, question: null, waitReason: null, transcript: [...task.transcript, { role: 'user', content }] });
+      this.store.message(task.conversationId, 'user', summary ?? content, taskId);
       this.store.event('task.answered', taskId);
     });
     this.emit('change'); this.kick();
@@ -238,7 +302,11 @@ export class Engine extends EventEmitter {
     const task = this.store.get('tasks', taskId);
     if (!task) throw new Error('Task not found');
     if (TERMINAL.has(task.status)) return;
-    this.store.patch('tasks', taskId, { status: 'cancelled', question: null, waitRequest: null });
+    if (task.waitReason === 'integration') {
+      const prompt = this.store.list('messages',m => m.taskId === taskId && m.content === task.question && m.role === 'assistant').at(-1);
+      if (prompt) this.store.patch('messages',prompt.id,{content:'Connection cancelled.'});
+    }
+    this.store.patch('tasks', taskId, { status: 'cancelled', surface: null, question: null, waitRequest: null, connection:null });
     this.active.get(taskId)?.abort();
     this.runtime.discardCheckpoint?.(taskId).catch(() => {});
     this.web.releaseTask?.(taskId).catch(() => {});
@@ -261,6 +329,15 @@ export class Engine extends EventEmitter {
     if (!task || task.status !== 'running') throw new Error('This task is no longer running');
     const [area, operation, ...rest] = args;
     const flags = list => { const out = {}; for (let i = 0; i < list.length; i += 2) { if (!list[i]?.startsWith('--') || list[i + 1] === undefined) throw new Error('Expected --name value'); out[list[i].slice(2)] = list[i + 1]; } return out; };
+    if (area === 'mcp' && operation === 'connect') {
+      const [server] = rest;
+      if (rest.length !== 1 || !/^[a-z][a-z0-9-]{0,39}$/.test(server) || ['chrome','tonk'].includes(server))
+        throw new Error('Use tonk mcp connect SERVER with a lowercase name only.');
+      if (this.integrations.servers.has(server)) return server + ' is already connected.';
+      this.store.patch('tasks',taskId,{waitRequest:{type:'integration',question:mcpQuestion(server),connection:{server,nonce:id()}}});
+      return 'Connection requested in chat. The task will resume automatically after approval.';
+    }
+    if (area === 'mcp') return text(await this.integrations.command(args.slice(1),request.signal));
     if (area === 'memory') {
       if (operation === 'list') return text(this.store.list('memories').map(({ id, title, tags }) => ({ id, title, tags })));
       if (operation === 'search') { const q = rest.join(' ').toLowerCase(); return text(this.store.list('memories', m => `${m.title} ${m.content} ${m.tags.join(' ')}`.toLowerCase().includes(q))); }
@@ -274,6 +351,19 @@ export class Engine extends EventEmitter {
       if (ids.some(key => this.store.get('tasks', key)?.parentId !== taskId)) throw new Error('You can wait only for your direct children');
       if (!ids.length) return 'No delegated tasks to wait for.';
       this.store.patch('tasks', taskId, { waitRequest: { type: 'children', ids } }); return 'Wait registered. This turn will suspend after the command; child completion resumes it without model polling.';
+    }
+    if (area === 'a2ui') {
+      if (args.length !== 2) throw new Error('Provide one quoted A2UI JSON batch');
+      const surface = updateSurface(task.surface, operation);
+      const question = surface?.components.find(c => c.component === 'Text' && typeof c.text === 'string')?.text || 'Review options';
+      if (surface?.components.some(c => c.component === 'Button')) {
+        this.store.patch('tasks', taskId, { waitRequest: { type:'a2ui', question, surface } });
+        return 'Surface ready. Waiting for a user action.';
+      }
+      this.store.patch('tasks', taskId, { surface });
+      if (surface) this.store.message(task.conversationId,'assistant',question,taskId,surface.revision);
+      this.emit('change');
+      return surface ? 'Displayed.' : 'Surface deleted.';
     }
     if (area === 'ask') { const question = args.slice(1).join(' ').trim(); if (!question) throw new Error('A question is required'); this.store.patch('tasks', taskId, { waitRequest: { type: 'question', question } }); return 'Question saved. This turn will suspend after the command; the answer resumes this task.'; }
     if (area === 'schedule') { const scheduled = this.createTask({ conversationId: task.conversationId, content: args.slice(2).join(' '), scheduledAt: operation, parentId: taskId }); return text({ id: scheduled.id, scheduledAt: scheduled.scheduledAt }); }
@@ -300,7 +390,7 @@ export class Engine extends EventEmitter {
       }
       return text(result);
     }
-    if (area === 'help' || !area) return 'tonk memory list|search QUERY|get ID [--at REV]|history [ID]|write --title TITLE --content CONTENT [--tags a,b] [--id ID]\ntonk delegate TASK\ntonk wait [CHILD_ID ...]\ntonk ask QUESTION\ntonk schedule ISO_TIME TASK\ntonk verify CHECK_COMMAND\ntonk task [ID]\ntonk history list [TASK_ID]|read COMMAND_ID|files REV|show REV PATH\ntonk web read URL|search QUERY\ntonk browser open URL|snapshot|find TEXT|text|click REF|fill REF TEXT|type REF TEXT|press KEY|scroll PIXELS|wait TEXT|act JSON|upload REF FILE|download REF FILE|screenshot|tabs|new [URL]|switch TAB|close';
+    if (area === 'help' || !area) return 'tonk mcp list|connect SERVER|tools SERVER|call SERVER TOOL JSON\ntonk memory list|search QUERY|get ID [--at REV]|history [ID]|write --title TITLE --content CONTENT [--tags a,b] [--id ID]\ntonk delegate TASK\ntonk wait [CHILD_ID ...]\ntonk a2ui JSON\ntonk ask QUESTION\ntonk schedule ISO_TIME TASK\ntonk verify CHECK_COMMAND\ntonk task [ID]\ntonk history list [TASK_ID]|read COMMAND_ID|files REV|show REV PATH\ntonk web read URL|search QUERY\ntonk browser open URL|snapshot|find TEXT|text|click REF|fill REF TEXT|type REF TEXT|press KEY|scroll PIXELS|wait TEXT|act JSON|upload REF FILE|download REF FILE|screenshot|tabs|new [URL]|switch TAB|close';
     throw new Error('Unknown command. Run tonk help.');
   }
   async close() {
@@ -309,6 +399,7 @@ export class Engine extends EventEmitter {
     await this.runtime.close(); await this.web.close();
     // Await in-flight cancellation before closing SQLite.
     while (this.active.size) await new Promise(resolve => setTimeout(resolve, 10));
+    await this.integrations.close();
     this.store.close();
   }
 }

@@ -1,5 +1,14 @@
+import { renderText } from './messages.js';
+import { enableSearch } from './search.js';
+import { modelSettings } from './settings.js';
+import { projectBrowser } from './projects.js';
+import { renderSurface, pruneSurfaceDrafts } from './a2ui.js';
+import { connectionShortcut } from './connections.js';
 const $ = (id) => document.getElementById(id);
 const paths = {
+  folder: ['M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z'],
+  down: ['m6 9 6 6 6-6'],
+  back: ['M20 12H4m7-7-7 7 7 7'],
   plus: ['M12 5v14','M5 12h14'],
   'arrow-up': ['M12 19V5','m6 11 6-6 6 6'],
   'arrow-right': ['M4 12h16','m14 6 6 6-6 6'],
@@ -32,6 +41,7 @@ const paths = {
 };
 function icon(name) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  node.dataset.icon = name;
   for (const [key, value] of Object.entries({viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':'1.6','stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'})) node.setAttribute(key, value);
   for (const d of paths[name] || paths.file) { const p = document.createElementNS(node.namespaceURI, 'path'); p.setAttribute('d', d); node.append(p); }
   return node;
@@ -44,16 +54,25 @@ function clockLabel(value) { if (!value) return ''; const date = new Date(value)
 function setHidden(node, hidden) { node.classList.toggle('hidden', hidden); }
 function toast(message, error = false) { const n = el('div', `toast${error ? ' error' : ''}`, message); $('toast-region').append(n); setTimeout(() => n.remove(), error ? 7000 : 4000); }
 async function api(path, options = {}) {
-  const response = await fetch(path, {credentials:'same-origin',...options,headers:{'Content-Type':'application/json',...options.headers},body:options.body == null ? undefined : JSON.stringify(options.body)});
+  let response;
+  try { response = await fetch(path, {credentials:'same-origin',...options,headers:{'Content-Type':'application/json',...options.headers},body:options.body == null ? undefined : JSON.stringify(options.body)}); }
+  catch (error) {
+    if (error.name === 'AbortError') throw error;
+    throw new Error('Couldn’t reach tonk. Check the connection and try again.');
+  }
   let payload; try { payload = await response.json(); } catch { payload = {}; }
   if (!response.ok) throw new Error(payload.error || `Request failed (${response.status}).`);
   return payload;
 }
-let state = {conversations:[],messages:[],tasks:[],memories:[],events:[],settings:{},capabilities:{},stats:{}};
-let activeConversation = localStorage.getItem('tonk.conversation') || null;
+let state = {projects:[],conversations:[],messages:[],tasks:[],memories:[],events:[],settings:{},capabilities:{},stats:{}};
+let activeConversation = sessionStorage.getItem('tonk.conversation') || localStorage.getItem('tonk.conversation') || null;
+function rememberChat(id) {
+  sessionStorage.setItem('tonk.conversation',id);
+  localStorage.setItem('tonk.conversation',id);
+}
 let activeView = ['chat','tasks','memory','history'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'chat';
 let taskFilter = 'all';
-let refreshing = false, refreshAgain = false, connectedOnce = false, submitting = false;
+let refreshing = null, refreshAgain = false, connectedOnce = false, submitting = false;
 let snapshotData = [], snapshotLoaded = false;
 let replyTarget = null, dismissedReplyTarget = null, newTaskIntent = false;
 const replyDrafts = new Map();
@@ -63,16 +82,45 @@ let conversationGeneration = 0;
 let activityPreference = null;
 let openTaskId = null, taskDetailRequest = 0, detailTaskFingerprint = '';
 let sidebarReturnFocus = null, activityReturnFocus = null;
-const mobileNavigation = matchMedia('(max-width: 700px)');
 const activityOverlay = matchMedia('(max-width: 1120px)');
 
 function needsAttention(task) { return (task.status === 'waiting' && Boolean(task.question)) || ['failed','interrupted','paused'].includes(task.status); }
 function taskPriority(task) { return task.status==='waiting'&&task.question ? 0 : needsAttention(task) ? 1 : ['running','queued','waiting'].includes(task.status) ? 2 : 3; }
 function sortedTasks(tasks) { return [...tasks].sort((a,b) => taskPriority(a)-taskPriority(b) || String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt))); }
 function composerDraft() { return {text:$('message-input').value, schedule:$('schedule-input').value, scheduleOpen:!$('schedule-field').classList.contains('hidden'), replyTarget, dismissedReplyTarget, newTaskIntent}; }
-function saveDraft() { conversationDrafts.set(activeConversation,composerDraft()); }
+function clearDraft(id) {
+  conversationDrafts.delete(id);
+  try { sessionStorage.removeItem('tonk.draft.'+id); } catch { /* Storage can be restricted. */ }
+}
+function saveDraft() {
+  const draft = composerDraft();
+  if (!draft.text && !draft.scheduleOpen && !draft.replyTarget && !draft.dismissedReplyTarget && !draft.newTaskIntent)
+    return clearDraft(activeConversation);
+  conversationDrafts.set(activeConversation,draft);
+  if (activeConversation) {
+    try { sessionStorage.setItem('tonk.draft.'+activeConversation,JSON.stringify(draft)); }
+    catch { /* In-memory drafts still work when the tab storage quota is exhausted. */ }
+  }
+}
+function readDraft(id) {
+  if (conversationDrafts.has(id)) return conversationDrafts.get(id);
+  if (id) {
+    try { return JSON.parse(sessionStorage.getItem('tonk.draft.'+id)) || {}; }
+    catch { /* Ignore a corrupted draft. */ }
+  }
+  return {};
+}
+// Unsent text is local to this tab. Never use it as a persisted conversation title.
+function chatTitle(chat) {
+  const title = chat.title || 'New conversation';
+  if (chat.id === activeConversation) return title;
+  const draft = readDraft(chat.id);
+  const text = draft.text?.trim().replace(/\s+/g,' ');
+  if (!text && !draft.scheduleOpen) return title;
+  return 'Draft · ' + (!chat.updatedAt && text ? text.slice(0,42) : title);
+}
 function restoreDraft() {
-  const draft = conversationDrafts.get(activeConversation) || {};
+  const draft = readDraft(activeConversation);
   $('message-input').value = draft.text || '';
   $('schedule-input').value = draft.schedule || '';
   setHidden($('schedule-field'), !draft.scheduleOpen);
@@ -81,13 +129,20 @@ function restoreDraft() {
   newTaskIntent = Boolean(draft.newTaskIntent);
   resizeComposer();
 }
+function activateCreatedChat(chat,project) {
+  // The creation response and the live state update can arrive in either order.
+  if (!state.conversations.some(c=>c.id===chat.id)) state.conversations.push(chat);
+  if (project && !state.projects.some(p=>p.id===project.id)) state.projects.push(project);
+  return activateConversation(chat.id);
+}
 async function activateConversation(id) {
   if (activeConversation !== id) {
+    showTools(false);
     saveDraft();
     activeConversation = id;
     conversationGeneration++;
     activityPreference = null;
-    localStorage.setItem('tonk.conversation', id);
+    rememberChat(id);
     restoreDraft();
     messageFingerprint = '';
     // The old messages remain in state until the requested conversation arrives.
@@ -103,7 +158,7 @@ function setTaskFilter(filter) {
   renderTasks();
 }
 function startNewTask() {
-  dismissedReplyTarget = replyTarget || state.tasks.find(t=>t.conversationId===activeConversation&&t.status==='waiting'&&t.question)?.id || null;
+  dismissedReplyTarget = replyTarget || state.tasks.find(t=>t.conversationId===activeConversation&&t.status==='waiting'&&t.question&&!['integration','a2ui'].includes(t.waitReason))?.id || null;
   replyTarget = null;
   newTaskIntent = true;
   updateReplyContext();
@@ -112,8 +167,8 @@ function startNewTask() {
   $('message-input').focus();
 }
 function syncDrawers() {
-  const sidebarOpen = mobileNavigation.matches && $('app').classList.contains('sidebar-open');
-  $('workspace-sidebar').inert = mobileNavigation.matches && !sidebarOpen;
+  const sidebarOpen = $('app').classList.contains('sidebar-open');
+  $('workspace-sidebar').inert = !sidebarOpen;
   $('mobile-menu').setAttribute('aria-expanded',String(sidebarOpen));
   const activityOpen = !$('app').classList.contains('activity-hidden') && (!activityOverlay.matches || $('app').classList.contains('activity-open')) && activeView==='chat';
   $('activity-panel').inert = !activityOpen;
@@ -130,7 +185,7 @@ function setSidebar(open, restoreFocus = true) {
   $('app').classList.toggle('sidebar-open',open);
   syncDrawers();
   if(open) $('close-sidebar').focus();
-  else if(restoreFocus && mobileNavigation.matches && sidebarReturnFocus) sidebarReturnFocus.focus();
+  else if(restoreFocus && sidebarReturnFocus) sidebarReturnFocus.focus();
 }
 function setActivity(open, restoreFocus = true) {
   if(open && activityOverlay.matches) activityReturnFocus=document.activeElement;
@@ -152,9 +207,21 @@ function restoreReplyFocus(saved) {
   if(input) { input.focus({preventScroll:true}); input.setSelectionRange(saved.start,saved.end); }
 }
 
-async function refresh() {
-  if (refreshing) { refreshAgain = true; return; }
-  refreshing = true;
+// Coalesce SSE bursts. A caller waiting to reveal a project, task, or search
+// result must wait for the current conversation's state, even during a reload.
+function refresh() {
+  if (refreshing) { refreshAgain = true; return refreshing; }
+  refreshing = (async () => {
+    try {
+      do {
+        refreshAgain = false;
+        await fetchState();
+      } while (refreshAgain);
+    } finally { refreshing = null; }
+  })();
+  return refreshing;
+}
+async function fetchState() {
   const requestedConversation = activeConversation, requestedGeneration = conversationGeneration;
   try {
     const next = await api('/api/state' + (requestedConversation ? `?conversationId=${encodeURIComponent(requestedConversation)}` : ''));
@@ -162,40 +229,195 @@ async function refresh() {
     state = {...state,...next,settings:{...state.settings,...next.settings},capabilities:{...state.capabilities,...next.capabilities},stats:{...state.stats,...next.stats}};
     for (const field of ['conversations','messages','tasks','memories','events']) if (!Array.isArray(state[field])) state[field] = [];
     if (!activeConversation || !state.conversations.some(c => c.id === activeConversation)) {
+      const firstVisit = !activeConversation;
       saveDraft();
       activeConversation = next.conversationId || state.conversations[0]?.id || null;
-      restoreDraft();
-    }
-    if (activeConversation) localStorage.setItem('tonk.conversation', activeConversation);
+      // Typing can begin while the very first state request is still pending.
+      if (firstVisit && conversationDrafts.has(null)) {
+        conversationDrafts.delete(null);
+        saveDraft();
+      } else restoreDraft();
+      if (activeConversation) rememberChat(activeConversation);
+    } else if (!sessionStorage.getItem('tonk.conversation')) sessionStorage.setItem('tonk.conversation',activeConversation);
+    pruneSurfaceDrafts(state.tasks);
     connectedOnce = true;
     render();
+    if (events.readyState === EventSource.OPEN) markConnection(true);
   } catch (err) {
     if(requestedGeneration !== conversationGeneration) { refreshAgain=true; return; }
     if (!connectedOnce) { $('chat-messages').replaceChildren(empty('plug','tonk is starting up.','The local service isn’t responding yet. It will reconnect automatically.')); }
     markConnection(false);
-  } finally {
-    refreshing = false;
-    if (refreshAgain) { refreshAgain = false; refresh(); }
   }
 }
+let retryTimer;
+function retryConnection() {
+  if (events.readyState === EventSource.CLOSED) connectEvents();
+  else refresh();
+}
+$('retry-connection').onclick = retryConnection;
 function markConnection(connected) {
+  clearTimeout(retryTimer);
+  // EventSource retries network interruptions, but stops after some HTTP
+  // errors. A state request can also fail while the event stream stays open.
+  if (!connected && events.readyState !== EventSource.CONNECTING)
+    retryTimer = setTimeout(retryConnection, 3000);
   $('connection-dot').className = `status-light ${connected ? 'connected' : 'disconnected'}`;
   $('connection-label').textContent = connected ? 'Service is running' : 'Reconnecting…';
   setHidden($('offline-banner'), connected);
 }
 function setView(view) {
-  const closingSidebar=mobileNavigation.matches&&$('app').classList.contains('sidebar-open');
+  const closingSidebar=$('app').classList.contains('sidebar-open');
   activeView = view;
   location.hash = view;
   document.querySelectorAll('.view').forEach(n => setHidden(n, n.id !== `${view}-view`));
   document.querySelectorAll('[data-view]').forEach(n => { n.classList.toggle('selected',n.dataset.view === view); n.setAttribute('aria-current', n.dataset.view === view ? 'page' : 'false'); });
   $('page-label').textContent = {chat:'Chat',tasks:'Work',memory:'Memory',history:'History'}[view];
   setHidden($('toggle-activity'),view !== 'chat');
+  setHidden($('quick-chat'),view === 'tasks');
+  setHidden($('needs-you-button'),view === 'tasks' || !state.tasks.some(needsAttention));
+  setHidden($('switch-project'),view !== 'chat');
+  $('page-label').classList.toggle('sr-only',view === 'chat');
   setSidebar(false, false);
   syncDrawers();
   if(closingSidebar){$('page-label').tabIndex=-1;$('page-label').focus({preventScroll:true});}
   if (view === 'history' && !snapshotLoaded) loadHistory();
 }
+let mcpBusy = false, mcpFingerprint;
+function renderIntegrations() {
+  const servers = state.integrations || [];
+  const fingerprint = JSON.stringify([servers, mcpBusy]);
+  if (fingerprint === mcpFingerprint) return;
+  mcpFingerprint = fingerprint;
+  const list = $('mcp-servers');
+  list.replaceChildren();
+  const labels = new Map([['parallel','Parallel Search'],['parallel-task','Parallel Task']]);
+  for (const server of servers) {
+    const row = el('div','mcp-row');
+    const label = labels.get(server.id) || server.id;
+    labels.delete(server.id);
+    const info = el('span','',label + ' · ' + server.count + ' tools');
+    info.title = server.url;
+    const remove = button('Disconnect','text-button',() => {
+      if (confirm('Remove ' + label + ' from this workspace?')) manageMcp({id:server.id},true);
+    });
+    row.append(info,remove);
+    list.append(row);
+  }
+  for (const [id,label] of labels) {
+    const row = el('div','mcp-row');
+    row.append(el('span','',label),button(id === 'parallel' ? 'Connect Parallel' : 'Connect Task',
+      'secondary-button',() => manageMcp({id})));
+    list.append(row);
+  }
+  for (const control of list.querySelectorAll('button')) control.disabled = mcpBusy;
+  $('mcp-add').disabled = mcpBusy;
+}
+
+const toolsPanel = $('chat-tools');
+function showTools(show) {
+  if (show) toolsPanel.showPopover();
+  else toolsPanel.hidePopover();
+}
+function positionTools() {
+  const trigger = $('more-tools').getBoundingClientRect();
+  toolsPanel.style.setProperty('--tools-left', trigger.left + 'px');
+  toolsPanel.style.setProperty('--tools-above', Math.max(80, trigger.top - 8) + 'px');
+}
+toolsPanel.addEventListener('beforetoggle', event => {
+  const open = event.newState === 'open';
+  $('more-tools').setAttribute('aria-expanded',String(open));
+  if (open) positionTools();
+  else toggleConnections(false);
+});
+window.addEventListener('resize', () => {
+  if (toolsPanel.matches(':popover-open')) positionTools();
+});
+function toggleConnections(show) {
+  setHidden($('mcp-panel'),!show);
+  $('mcp-toggle').setAttribute('aria-expanded',String(show));
+  toolsPanel.scrollTop = 0;
+}
+$('mcp-toggle').addEventListener('click',() => toggleConnections($('mcp-panel').classList.contains('hidden')));
+
+function connectionCard(task) {
+  const {server:id,nonce} = task.connection;
+  const box = el('div','connection-card');
+  box.dataset.task = task.id;
+  const parallel = id === 'parallel' || id === 'parallel-task';
+  const status = el('p','field-help','All tasks in this workspace can use these tools.');
+  status.setAttribute('role','status');
+  const input = {id,nonce,taskId:task.id};
+  if (!parallel) {
+    for (const [key,label] of [['url','HTTPS endpoint'],['authOrigin','OAuth origin (if different)']]) {
+      const field = el('label','',label);
+      const control = el('input');
+      control.type = 'url';
+      control.autocomplete = 'off';
+      control.addEventListener('input',() => { input[key] = control.value.trim(); });
+      field.append(control);
+      box.append(field);
+    }
+  }
+  const actions = el('div','connection-actions');
+  const connect = button(id==='parallel'?'Connect Parallel':id==='parallel-task'?'Connect Parallel Task':'Connect '+id,
+    'primary-button',() => manageMcp(input,false,status,connect));
+  actions.append(connect,button('Cancel','text-button',()=>taskAction(task.id,'cancel')));
+  box.append(status,actions);
+  return box;
+}
+
+async function manageMcp(input, remove = false, status = $('mcp-status'), control) {
+  if (mcpBusy) return;
+  mcpBusy = true;
+  if (control) control.disabled = true;
+  renderIntegrations();
+  status.textContent = remove ? 'Disconnecting…' : 'Checking server…';
+  try {
+    const result = await api('/api/mcp/servers',{method:remove?'DELETE':'POST',headers:{'X-Tonk-MCP':'manage'},body:input});
+    if (result.authorization) {
+      // The provider owns its consent page. Restore this exact chat and its
+      // unsent drafts on return, without storing any OAuth material here.
+      saveDraft();
+      sessionStorage.setItem('tonk.mcp.return',JSON.stringify({
+        conversation:activeConversation,drafts:[...conversationDrafts],panel:!input.taskId,
+        taskId:input.taskId,expires:Date.now()+600000
+      }));
+      location.assign(result.authorization);
+      return;
+    }
+    status.textContent = remove ? 'Disconnected.' : 'Connected.';
+    await refresh();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    mcpBusy = false;
+    if (control) control.disabled = false;
+    renderIntegrations();
+  }
+}
+
+function restoreConnection() {
+  const outcome = new URLSearchParams(location.search).get('mcp');
+  const saved = sessionStorage.getItem('tonk.mcp.return');
+  sessionStorage.removeItem('tonk.mcp.return');
+  if (outcome) history.replaceState(null,'','/#chat');
+  if (!saved) return;
+  const data = JSON.parse(saved);
+  if (data.expires < Date.now()) return;
+  activeConversation = data.conversation;
+  rememberChat(activeConversation);
+  for (const [key,draft] of data.drafts) conversationDrafts.set(key,draft);
+  restoreDraft();
+  if (data.panel) requestAnimationFrame(() => { showTools(true); toggleConnections(true); });
+  if (outcome !== 'connected') toast('Connection cancelled or expired. Try again in chat.',true);
+  else if (data.panel) toast('Connected.');
+}
+window.addEventListener('pageshow',event => {
+  if (event.persisted) { restoreConnection(); refresh(); }
+});
+$('mcp-add').addEventListener('click', () => manageMcp({
+  id:$('mcp-name').value.trim(),url:$('mcp-url').value.trim(),authOrigin:$('mcp-auth').value.trim()
+}));
 function renderBrowserSetup() {
   const status = ['localhost','127.0.0.1','[::1]'].includes(location.hostname) && location.protocol === 'http:'
     ? state.capabilities.browserSetup : 'remote';
@@ -220,13 +442,13 @@ $('browser-setup').addEventListener('click', async () => {
   renderBrowserSetup();
 });
 function render() {
+  renderIntegrations();
   renderBrowserSetup();
   updateReplyContext();
-  renderNavigation(); renderMessages(); renderTasks(); renderMemories(); renderEvents();
+  renderNavigation(); renderMessages(); projects.render(); renderTasks(); renderMemories(); renderEvents();
   const configured = state.capabilities.configured ?? state.settings.hasApiKey;
-  setHidden($('connect-model'), Boolean(configured));
+  updateSendButton();
   setHidden($('chat-starters'), !configured || !$('chat-column').classList.contains('is-empty'));
-  setHidden($('send-button'), !configured);
   setHidden($('model-label'), !configured);
   $('model-label').textContent = state.settings.model || 'Model settings';
   $('model-label').title = 'Model settings';
@@ -239,7 +461,7 @@ function render() {
   setHidden($('workers-pill'), !summary);
   $('workers-pill').classList.toggle('working', running > 0);
   $('needs-you-label').textContent = `${attention} ${attention===1?'needs':'need'} you`;
-  setHidden($('needs-you-button'),!attention);
+  setHidden($('needs-you-button'),!attention || activeView==='tasks');
   const unfinished = state.tasks.filter(t => !['completed','cancelled'].includes(t.status)).length;
   $('task-count').textContent = unfinished;
   $('task-count').classList.toggle('attention',attention>0);
@@ -248,11 +470,9 @@ function render() {
   setHidden($('memory-count'),!state.memories.length);
   $('needs-you-count').textContent = attention;
   setHidden($('needs-you-count'),!attention);
-  const currentActive = state.tasks.some(t=>t.conversationId===activeConversation && !['completed','cancelled'].includes(t.status));
   if(activityPreference===null) {
-    const show=currentActive&&!activityOverlay.matches;
-    $('app').classList.toggle('activity-hidden',!show);
-    $('app').classList.toggle('activity-open',show);
+    $('app').classList.add('activity-hidden');
+    $('app').classList.remove('activity-open');
   }
   syncDrawers();
   if(openTaskId && $('task-dialog').open) {
@@ -261,9 +481,9 @@ function render() {
   }
 }
 function updateReplyContext() {
-  const waiting=state.tasks.filter(t=>t.conversationId===activeConversation&&t.status==='waiting'&&t.question);
+  const waiting=state.tasks.filter(t=>t.conversationId===activeConversation&&t.status==='waiting'&&t.question&&!['integration','a2ui'].includes(t.waitReason));
   if(replyTarget&&!waiting.some(t=>t.id===replyTarget))replyTarget=null;
-  if(!replyTarget&&!newTaskIntent&&!$('message-input').value.trim()&&!$('schedule-input').value&&waiting.length===1&&waiting[0].id!==dismissedReplyTarget)replyTarget=waiting[0].id;
+  if(!replyTarget&&!newTaskIntent&&!$('message-input').value.trim()&&$('schedule-field').classList.contains('hidden')&&waiting.length===1&&waiting[0].id!==dismissedReplyTarget)replyTarget=waiting[0].id;
   const task=waiting.find(t=>t.id===replyTarget);
   setHidden($('reply-context'),!task);
   $('reply-question').textContent=task?.question||'';
@@ -276,15 +496,25 @@ async function selectReply(id) {
   if(task?.conversationId && task.conversationId!==activeConversation) await activateConversation(task.conversationId);
   replyTarget=id; dismissedReplyTarget=null; newTaskIntent=false; setView('chat'); updateReplyContext(); saveDraft(); $('message-input').focus();
 }
+let navigationKey = '';
 function renderNavigation() {
+  const key = JSON.stringify([activeConversation,state.conversations,state.projects.map(p=>[p.id,p.name])]);
+  if (key===navigationKey) return;
+  navigationKey=key;
   const focusedConversation=document.activeElement?.dataset?.conversation;
   const list = $('conversation-list'); list.replaceChildren();
   if (!state.conversations.length) list.append(el('p','sidebar-empty','Your conversations will appear here.'));
-  for (const conversation of state.conversations) {
-    const item = button(conversation.title || 'New conversation', `conversation-item${conversation.id === activeConversation ? ' active' : ''}`, () => activateConversation(conversation.id));
+  const projectNames=new Map(state.projects.map(p=>[p.id,p.name]));
+  const recent = state.conversations.slice().sort((a,b)=>(b.updatedAt||b.createdAt).localeCompare(a.updatedAt||a.createdAt));
+  for (const conversation of recent) {
+    const title = chatTitle(conversation);
+    const item = button(title, `conversation-item${conversation.id === activeConversation ? ' active' : ''}`, () => activateConversation(conversation.id));
     item.dataset.conversation=conversation.id;
     item.setAttribute('aria-current',conversation.id===activeConversation?'page':'false');
-    item.title = conversation.title || 'New conversation'; list.append(item);
+    const projectName=projectNames.get(conversation.projectId);
+    if (projectName) item.append(el('span','conversation-project',projectName));
+    item.title = [projectName,title].filter(Boolean).join(' · ');
+    list.append(item);
     if(focusedConversation===conversation.id) item.focus({preventScroll:true});
   }
 }
@@ -301,27 +531,7 @@ function renderStarters() {
     {title:'Make a plan',icon:'tasks',prompt:'Help me turn a goal into a concrete plan. Ask what I want to achieve before starting.'},
     {title:'Explore an idea',icon:'compass',prompt:'Help me research a topic. Ask me what I want to understand, then explore different angles in parallel.'},
   ];
-  for (const starter of starters) cards.append(button(starter.title,'starter-card',()=>{$('message-input').value=starter.prompt;resizeComposer();saveDraft();$('message-input').focus();},starter.icon));
-}
-function appendInline(target, text) {
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))/g;
-  let cursor = 0, match;
-  while ((match = pattern.exec(text))) {
-    target.append(document.createTextNode(text.slice(cursor,match.index)));
-    if (match[0][0] === '`') target.append(el('code','',match[0].slice(1,-1)));
-    else if (match[0].startsWith('**')) target.append(el('strong','',match[0].slice(2,-2)));
-    else { const a = el('a','',match[2]); a.href = match[3]; a.target='_blank'; a.rel='noopener noreferrer'; target.append(a); }
-    cursor = pattern.lastIndex;
-  }
-  target.append(document.createTextNode(text.slice(cursor)));
-}
-function renderText(text) {
-  const wrapper = el('div','message-body'); const chunks = String(text ?? '').split(/```[^\n]*\n?/);
-  chunks.forEach((chunk,index) => {
-    if (index % 2) { const pre = el('pre'); pre.append(el('code','',chunk.replace(/\n$/,''))); wrapper.append(pre); }
-    else { const parts = chunk.split(/\n\s*\n/); for (const part of parts) { if (!part.trim()) continue; const p = el('p'); appendInline(p,part.trim()); wrapper.append(p); } }
-  });
-  return wrapper;
+  for (const starter of starters) cards.append(button(starter.title,'starter-card',()=>{showTools(false);$('message-input').value=starter.prompt;resizeComposer();saveDraft();$('message-input').focus();},starter.icon));
 }
 function captureTextSelection() {
   const focused=document.activeElement, selection=document.getSelection();
@@ -375,22 +585,55 @@ function createMessageRecord(message, key) {
   copy.addEventListener('pointerdown',e=>{if(e.button===0)record.copyOrigin=captureTextSelection();});
   copy.addEventListener('pointercancel',()=>{record.copyOrigin=null;});
   copy.addEventListener('keydown',()=>{record.copyOrigin=null;});
-  record.copyButton=copy;record.body=renderText(record.content);
+  record.copyButton=copy;record.body=renderText(record.content,user || Boolean(message.surfaceRevision));
   head.append(avatar,el('strong','',user?'You':'tonk'),time,copy);entry.append(head,record.body);
   return record;
 }
+function inlineStatus(task) {
+  if (!task || task.parentId || task.status==='completed' || task.status==='waiting') return null;
+  const row = el('div','chat-status');
+  row.setAttribute('role','status');
+  const action = (label,verb,style='text-button') => button(label,style,async e=>{
+    const control=e.currentTarget;
+    control.disabled=true;
+    try { await taskAction(task.id,verb); } finally { control.disabled=false; }
+  });
+  if (['failed','interrupted'].includes(task.status)) {
+    row.classList.add('chat-error');
+    const interrupted = task.status==='interrupted';
+    row.append(el('strong','',interrupted?'Task interrupted':'Couldn’t finish this request'));
+    row.append(el('p','',interrupted ? 'Check what ran before resuming. Some actions may already have completed.' :
+      task.error || 'Open the task details to see what happened.'));
+    if (/api key|provider|settings|model|base url/i.test(task.error || ''))
+      row.append(button('Model settings','text-button',openSettings));
+    row.append(button('Details','text-button',()=>openTask(task.id)),action('Resume','resume','secondary-button'));
+  } else if (task.status==='cancelled') {
+    if (task.waitReason==='integration') return null;
+    row.append(el('span','','Task cancelled.'));
+  } else if (task.scheduledAt) {
+    row.append(icon('clock'), el('span','','Scheduled for '+dateLabel(task.scheduledAt,true)),action('Cancel','cancel'));
+  } else if (['running','queued'].includes(task.status)) {
+    row.classList.add('working-line');
+    const dots=el('span','working-dots');
+    for(let i=0;i<3;i++) dots.append(el('i'));
+    row.append(dots,el('span','',task.status==='running'?'Working on it…':'Queued'),action('Stop','cancel'));
+  } else return null;
+  return row;
+}
 let messageFingerprint = '';
-let renderedMessageConversation, welcomeMessage=null, workingMessage=null;
+let renderedMessageConversation, welcomeMessage=null;
 const messageRecords=new Map();
 function renderMessages() {
   const messages = state.messages.filter(m => (!m.conversationId || m.conversationId === activeConversation) && !['tool','system'].includes(m.role));
-  const running = state.tasks.filter(t => t.conversationId === activeConversation && ['running','queued'].includes(t.status));
-  const fingerprint = JSON.stringify([activeConversation,messages,state.tasks.filter(t=>t.conversationId===activeConversation).map(t=>[t.id,t.status,t.question])]);
+  const tasks = state.tasks.filter(t=>t.conversationId===activeConversation);
+  const byId = new Map(tasks.map(task=>[task.id,task]));
+  const latest = new Map(messages.map(message=>[message.taskId,message]));
+  const fingerprint = JSON.stringify([activeConversation,messages,tasks.map(t=>[t.id,t.status,t.question,t.surface?.revision,t.error,t.scheduledAt,t.browser?.active])]);
   if (fingerprint === messageFingerprint) return;
   messageFingerprint = fingerprint;
   const scroll = $('chat-scroll'); const wasAtBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
   const list = $('chat-messages');
-  if(renderedMessageConversation!==activeConversation){list.replaceChildren();messageRecords.clear();welcomeMessage=null;workingMessage=null;renderedMessageConversation=activeConversation;}
+  if(renderedMessageConversation!==activeConversation){list.replaceChildren();messageRecords.clear();welcomeMessage=null;renderedMessageConversation=activeConversation;}
   $('chat-column').classList.toggle('is-empty',!messages.length);
   if(messages.length){welcomeMessage?.remove();welcomeMessage=null;}
   else if(!welcomeMessage){welcomeMessage=welcome();list.prepend(welcomeMessage);}
@@ -400,29 +643,60 @@ function renderMessages() {
     let record=messageRecords.get(key);
     if(!record||record.role!==message.role){record?.entry.remove();record=createMessageRecord(message,key);messageRecords.set(key,record);}
     retained.add(key);ordered.push(record.entry);
+    const taskForMessage = latest.get(message.taskId)===message ? byId.get(message.taskId) : null;
+    const statusKey = JSON.stringify([taskForMessage?.status,taskForMessage?.error,taskForMessage?.scheduledAt]);
+    if (record.statusKey !== statusKey) {
+      record.status?.remove();
+      record.status = inlineStatus(taskForMessage);
+      record.statusKey = statusKey;
+    }
+    if (record.status) ordered.push(record.status);
     const content=String(message.content??'');
-    if(record.content!==content){const body=renderText(content);record.body.replaceWith(body);record.body=body;record.content=content;}
+    if(record.content!==content){const body=renderText(content,message.role==='user' || Boolean(message.surfaceRevision));record.body.replaceWith(body);record.body=body;record.content=content;}
     if(record.createdAt!==message.createdAt){record.time.textContent=clockLabel(message.createdAt);if(message.createdAt)record.time.dateTime=message.createdAt;else record.time.removeAttribute('datetime');record.createdAt=message.createdAt;}
-    const pending=state.tasks.find(t=>t.id===message.taskId&&t.status==='waiting'&&t.question===message.content);
+    if (message.surfaceRevision) {
+      const task = state.tasks.find(t=>t.id===message.taskId && t.surface?.revision===message.surfaceRevision);
+      const visible = task && (!task.surface.components.some(c=>c.component==='Button') ||
+        (task.status==='waiting' && task.waitReason==='a2ui'));
+      record.body.classList.toggle('hidden',Boolean(visible));
+      if (!visible) { record.surface?.remove(); record.surface=null; }
+      else if (!record.surface) {
+        record.surface=renderSurface(task,async body=>{
+          await api('/api/tasks/'+encodeURIComponent(task.id)+'/a2ui',{method:'POST',body});
+          await refresh();
+        });
+        record.entry.append(record.surface);
+      }
+      continue;
+    }
+    const pending=state.tasks.find(t=>taskForMessage && message.role==='assistant'&&t.id===message.taskId&&t.status==='waiting'&&t.waitReason!=='a2ui'&&t.question===message.content);
     if(record.pendingTaskId!==(pending?.id||null)){
-      record.replyButton?.remove();record.replyButton=pending?button('Answer this question','message-reply',()=>selectReply(pending.id),'chat'):null;record.pendingTaskId=pending?.id||null;
-      if(record.replyButton)record.entry.append(record.replyButton);
+      record.replyButton?.remove();
+      record.pendingTaskId = pending?.id || null;
+      record.replyButton = !pending ? null : pending.waitReason === 'integration'
+        ? connectionCard(pending) : button('Answer this question','message-reply',()=>selectReply(pending.id),'chat');
+      if (record.replyButton) record.entry.append(record.replyButton);
+    }
+    if (pending?.waitReason==='question' && pending.browser?.active) {
+      if (!record.viewChrome) {
+        record.viewChrome=button('View Chrome','browser-control',()=>viewBrowser(pending.id),'browser');
+        record.entry.append(record.viewChrome);
+      }
+    } else {
+      record.viewChrome?.remove();
+      record.viewChrome=null;
     }
   }
-  for(const [key,record] of messageRecords){if(!retained.has(key)){record.entry.remove();messageRecords.delete(key);}}
+  for(const [key,record] of messageRecords){if(!retained.has(key)){record.entry.remove();record.status?.remove();messageRecords.delete(key);}}
   // Only insert new or actually reordered entries. Re-appending an unchanged
   // selected node would discard the browser's text selection in some browsers.
   let next=list.firstChild;
   for(const entry of ordered){if(entry===next)next=next.nextSibling;else list.insertBefore(entry,next);}
-  if(running.length){
-    const label=running.some(t=>t.status==='running')?'Working on it…':running.every(t=>t.scheduledAt)?'Scheduled for later.':'Ready to start.';
-    if(!workingMessage){workingMessage=el('div','working-line');const dots=el('span','working-dots');for(let i=0;i<3;i++)dots.append(el('i'));workingMessage.append(dots,document.createTextNode(label));list.append(workingMessage);}
-    else if(workingMessage.lastChild.nodeValue!==label)workingMessage.lastChild.nodeValue=label;
-  } else {workingMessage?.remove();workingMessage=null;}
-  if (wasAtBottom || submitting) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
+  if (wasAtBottom || submitting) requestAnimationFrame(jumpLatest);
+  else updateFollowState();
 }
 function taskStatus(task) {
-  const label = {queued:task.scheduledAt ? 'Scheduled' : 'Queued',running:'Working',waiting:task.question ? 'Needs you' : 'Waiting',completed:'Completed',failed:'Needs attention',cancelled:'Cancelled',interrupted:'Interrupted',paused:'Paused'}[task.status] || task.status;
+  const label = {queued:task.scheduledAt ? 'Scheduled' : 'Queued',running:'Working',waiting:({a2ui:'Choose in chat',question:'Question',budget:'Approval',integration:'Connection'})[task.waitReason] || 'Waiting',completed:'Completed',failed:'Failed',cancelled:'Cancelled',interrupted:'Interrupted',paused:'Paused'}[task.status] || task.status;
   const node = el('span',`task-status ${task.status}`); node.append(icon({running:'spark',completed:'check',waiting:'pause',failed:'alert',interrupted:'alert',cancelled:'close'}[task.status] || 'clock'),document.createTextNode(label)); return node;
 }
 function verificationBadge(task) {
@@ -557,11 +831,24 @@ function taskCard(task, showConversation = false) {
   const verification=verificationBadge(task);if(verification)card.append(verification);
   if (showConversation || task.parentId) {
     const conversation=state.conversations.find(c=>c.id===task.conversationId);
-    const context=[task.parentId?'Delegated work':null,showConversation?conversation?.title:null].filter(Boolean).join(' · ');
+    const project=state.projects?.find(p=>p.id===conversation?.projectId);
+    const subject=conversation?.title!==task.title ? conversation?.title : null;
+    const context=[task.parentId?'Delegated work':null,showConversation && (project?.name || subject)].filter(Boolean).join(' · ');
     if(context)card.append(el('p','task-card-context',context));
   }
+  const actions=el('div','task-card-actions');
   if (task.scheduledAt && task.status === 'queued') card.append(el('p','task-card-result',`Starts ${dateLabel(task.scheduledAt,true)}`));
-  if (task.question && task.status === 'waiting') {
+  if (['integration','a2ui'].includes(task.waitReason) && task.status === 'waiting') {
+    actions.append(button('View in chat','view-request',async () => {
+      if ($('task-dialog').open) $('task-dialog').close();
+      await activateConversation(task.conversationId);
+      requestAnimationFrame(()=>{
+        const surface=$('chat-messages').querySelector('[data-task="'+CSS.escape(task.id)+'"]');
+        surface?.scrollIntoView({block:'center',behavior:'instant'});
+        surface?.querySelector('input,button,textarea')?.focus({preventScroll:true});
+      });
+    }));
+  } else if (task.question && task.status === 'waiting') {
     const box=el('div','question-box',task.question); const form=el('form','question-form'); const input=el('input'); input.placeholder='Your answer…'; input.required=true; input.dataset.replyTask=task.id; input.setAttribute('aria-label','Answer tonk’s question'); input.value=replyDrafts.get(task.id) || ''; input.addEventListener('input',()=>replyDrafts.set(task.id,input.value));
     const submit=el('button','','Reply');submit.type='submit';form.append(input,submit);
     form.addEventListener('submit',async(e)=>{ e.preventDefault();const content=input.value.trim();if(!content)return;submit.disabled=true;try{await api(`/api/tasks/${encodeURIComponent(task.id)}/reply`,{method:'POST',body:{content}});replyDrafts.delete(task.id);toast('Answer sent. Back to it.');await refresh();}catch(err){toast(err.message,true);}finally{submit.disabled=false;}});box.append(form);card.append(box);
@@ -570,7 +857,6 @@ function taskCard(task, showConversation = false) {
     card.append(el('p','task-card-result',task.error || task.result || waitLabel));
   }
   const browser=browserControls(task);if(browser)card.append(browser);
-  const actions=el('div','task-card-actions');
   actions.append(button('Details','',()=>openTask(task.id)));
   if (['failed','interrupted','paused'].includes(task.status)) actions.append(button('Resume','resume-button',()=>taskAction(task.id,'resume')));
   if (!['completed','cancelled','failed'].includes(task.status)) actions.append(button('Cancel','',()=>taskAction(task.id,'cancel')));
@@ -578,7 +864,7 @@ function taskCard(task, showConversation = false) {
 }
 let tasksFingerprint = '';
 function renderTasks() {
-  const fingerprint=JSON.stringify([state.tasks,state.conversations,taskFilter,activeConversation]);
+  const fingerprint=JSON.stringify([state.tasks,state.conversations,state.projects?.map(p=>p.name),taskFilter,activeConversation]);
   if(fingerprint===tasksFingerprint)return;
   tasksFingerprint=fingerprint;
   const focused=captureReplyFocus();
@@ -615,7 +901,7 @@ function renderTasks() {
     const section=el('section','work-group');
     const heading=el('h2',`work-group-heading${group.attention?' attention':''}`,group.name);
     heading.append(el('span','',String(tasks.length)));
-    section.append(heading);
+    if (taskFilter==='all' && groups.filter(g=>filtered.some(g.test)).length>1) section.append(heading);
     for(const task of tasks)section.append(taskCard(task,true));
     all.append(section);
   }
@@ -675,21 +961,28 @@ async function openTask(id, {quiet=false} = {}) {
 }
 function openMemory(memory={}) {$('memory-dialog-title').textContent=memory.id?'Edit memory':'Add a memory';$('memory-id').value=memory.id||'';$('memory-title').value=memory.title||'';$('memory-content').value=memory.content||'';$('memory-tags').value=(memory.tags||[]).join(', ');$('memory-error').textContent='';$('memory-dialog').showModal();}
 async function deleteMemory(memory){if(!confirm(`Remove “${memory.title}” from current memory? Its Git history remains.`))return;try{await api(`/api/memories/${encodeURIComponent(memory.id)}`,{method:'DELETE'});toast('Memory removed.');snapshotLoaded=false;await refresh();}catch(err){toast(err.message,true);}}
-function openSettings(){const s=state.settings;$('provider-input').value=s.provider||'openai';$('model-input').value=s.model||'';$('base-url-input').value=s.baseUrl||'';$('api-key-input').value='';$('api-key-input').placeholder=s.hasApiKey?'Saved — leave blank to keep':'Paste your API key';$('key-status').textContent=s.hasApiKey?'Already connected':'';$('workers-input').value=s.maxWorkers||3;$('settings-error').textContent='';const cap=$('capability-list');cap.replaceChildren();for(const [name,key] of [['Git history','git'],['Unkernel','unkernel'],['MCPFS','mcpfs'],['Browser','browser']]){const available=Boolean(state.capabilities[key]);const badge=el('span',`capability-badge${available?'':' unavailable'}`);badge.append(icon(available?'check':'close'),document.createTextNode(`${name} ${available?'available':'not installed'}`));cap.append(badge);} $('settings-dialog').showModal();}
+const showSettings = modelSettings({api,refresh,toast,el,icon});
+function openSettings(){ showSettings(state,!state.capabilities.configured); }
 function resizeComposer(){const input=$('message-input');input.style.height='auto';input.style.height=`${Math.min(input.scrollHeight,220)}px`;}
 let creatingConversation=false;
-async function newConversation(){
+async function newConversation(projectId = projects.activeProject()?.id ?? null){
   if(creatingConversation)return;
+  const chat = state.conversations.find(c=>c.id===activeConversation);
+  if (!submitting && chat && !chat.updatedAt && (chat.projectId ?? null) === projectId &&
+      !state.messages.length && !$('message-input').value && $('schedule-field').classList.contains('hidden')) {
+    setView('chat');
+    showTools(false);
+    $('message-input').focus();
+    return;
+  }
   creatingConversation=true;
   const generation=conversationGeneration;
   try {
-    const result = await api('/api/conversations',{method:'POST',body:{}});
+    const result = await api('/api/conversations',{method:'POST',body:{projectId}});
     const created = result.conversation || result;
     if (!created.id) throw new Error('Could not create the conversation.');
     if (generation === conversationGeneration) {
-      // Activation renders immediately. SSE may have delivered the row already.
-      if (!state.conversations.some(c => c.id === created.id)) state.conversations.push(created);
-      await activateConversation(created.id);
+      await activateCreatedChat(created);
       $('message-input').focus();
     } else await refresh();
   }
@@ -697,10 +990,29 @@ async function newConversation(){
   finally{creatingConversation=false;}
 }
 
+function updateSendButton() {
+  const ready = Boolean(state.capabilities.configured ?? state.settings.hasApiKey) ||
+    Boolean(connectionShortcut($('message-input').value) && !replyTarget && !$('schedule-input').value);
+  setHidden($('connect-model'), ready);
+  setHidden($('send-button'), !ready);
+}
+$('message-input').addEventListener('input',updateSendButton);
+$('schedule-input').addEventListener('input',updateSendButton);
 $('chat-form').addEventListener('submit',async(e)=>{
   e.preventDefault();const content=$('message-input').value.trim();if(!content||submitting)return;
-  if(!(state.capabilities.configured??state.settings.hasApiKey)){openSettings();toast('Connect a model first. Your message is still here.');return;}
+  if (!connectedOnce) {
+    toast('Waiting for tonk to reconnect. Your draft is still here.');
+    retryConnection();
+    return;
+  }
+  updateSendButton();
+  if($('send-button').classList.contains('hidden')){openSettings();toast('Connect a model first. Your message is still here.');return;}
   const scheduledValue=$('schedule-input').value;let scheduledAt;
+  if(!scheduledValue && !$('schedule-field').classList.contains('hidden')){
+    toast('Choose a start time or remove the schedule to send now.',true);
+    $('schedule-input').focus();
+    return;
+  }
   if(scheduledValue){const date=new Date(scheduledValue);if(!Number.isFinite(+date)||+date<=Date.now()){toast('Choose a start time in the future.',true);return;}scheduledAt=date.toISOString();}
   const submittedDraft=composerDraft();
   const isSubmittedDraft=draft=>draft&&Object.keys(submittedDraft).every(key=>{
@@ -716,12 +1028,12 @@ $('chat-form').addEventListener('submit',async(e)=>{
   try{
     if(!sentConversation){
       const c=await api('/api/conversations',{method:'POST',body:{}});sentConversation=c.id||c.conversation?.id;if(!sentConversation)throw new Error('Could not create a conversation.');
-      if(conversationGeneration===generation && activeConversation===null){activeConversation=sentConversation;localStorage.setItem('tonk.conversation',sentConversation);}
+      if(conversationGeneration===generation && activeConversation===null){activeConversation=sentConversation;rememberChat(sentConversation);}
     }
     if(targetReply&&!scheduledAt)await api(`/api/tasks/${encodeURIComponent(targetReply)}/reply`,{method:'POST',body:{content}});
     else await api('/api/chat',{method:'POST',body:{conversationId:sentConversation,content,...scheduledAt?{scheduledAt}:{}}});
     const stored=conversationDrafts.get(sentConversation);
-    if(isSubmittedDraft(stored))conversationDrafts.delete(sentConversation);
+    if(isSubmittedDraft(stored))clearDraft(sentConversation);
     // A response may arrive after the user switches chats or starts another draft.
     if(activeConversation===sentConversation&&isSubmittedDraft(composerDraft())){
       replyTarget=null;dismissedReplyTarget=null;newTaskIntent=false;
@@ -746,7 +1058,8 @@ $('message-input').addEventListener('keydown',(e)=>{
   }
   if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('chat-form').requestSubmit();}
 });
-$('new-chat').addEventListener('click',newConversation);
+$('quick-chat').addEventListener('click',()=>newConversation());
+$('new-chat').addEventListener('click',()=>newConversation());
 $('new-task').addEventListener('click',startNewTask);
 document.querySelectorAll('[data-view]').forEach(n=>n.addEventListener('click',()=>setView(n.dataset.view)));
 document.querySelectorAll('[data-close]').forEach(n=>n.addEventListener('click',()=>$(n.dataset.close).close()));
@@ -759,13 +1072,22 @@ $('close-activity').addEventListener('click',()=>setActivity(false));
 $('activity-scrim').addEventListener('click',()=>setActivity(false));
 $('view-all-work').addEventListener('click',()=>{setActivity(false,false);setTaskFilter('all');setView('tasks');});
 $('needs-you-button').addEventListener('click',()=>{setTaskFilter('waiting');setView('tasks');});
-$('open-settings').addEventListener('click',openSettings);$('connect-model').addEventListener('click',openSettings);
+$('open-settings').addEventListener('click',()=>{setSidebar(false);openSettings();});$('connect-model').addEventListener('click',openSettings);
 $('model-label').addEventListener('click',openSettings);
-$('provider-input').addEventListener('change',()=>{const provider=$('provider-input').value;$('base-url-input').value=provider==='anthropic'?'https://api.anthropic.com':provider==='openai'?'https://api.openai.com/v1':'';});
-$('settings-form').addEventListener('submit',async(e)=>{e.preventDefault();$('settings-error').textContent='';$('save-settings').disabled=true;try{await api('/api/settings',{method:'PUT',body:{provider:$('provider-input').value,model:$('model-input').value.trim(),apiKey:$('api-key-input').value.trim(),baseUrl:$('base-url-input').value.trim(),maxWorkers:Number($('workers-input').value)}});$('api-key-input').value='';$('settings-dialog').close();toast('Settings saved.');await refresh();}catch(err){$('settings-error').textContent=err.message;}finally{$('save-settings').disabled=false;}});
-$('schedule-button').addEventListener('click',()=>{const field=$('schedule-field');setHidden(field,!field.classList.contains('hidden'));saveDraft();if(!field.classList.contains('hidden'))$('schedule-input').focus();});
+$('schedule-button').addEventListener('click',()=>{
+  showTools(false);
+  setHidden($('schedule-field'),false);
+  saveDraft();
+  $('schedule-input').focus();
+});
 $('schedule-input').addEventListener('input',saveDraft);
-$('clear-schedule').addEventListener('click',()=>{$('schedule-input').value='';setHidden($('schedule-field'),true);saveDraft();});
+$('clear-schedule').addEventListener('click',()=>{
+  $('schedule-input').value='';
+  setHidden($('schedule-field'),true);
+  saveDraft();
+  updateSendButton();
+  $('message-input').focus();
+});
 $('clear-reply').addEventListener('click',startNewTask);
 $('task-filters').addEventListener('click',(e)=>{const tab=e.target.closest('[data-filter]');if(tab)setTaskFilter(tab.dataset.filter);});
 $('memory-search').addEventListener('input',renderMemories);$('add-memory').addEventListener('click',()=>openMemory());
@@ -774,7 +1096,7 @@ $('refresh-history').addEventListener('click',()=>{loadHistory();refresh();});
 document.addEventListener('keydown',e=>{
   if(document.querySelector('dialog[open]'))return;
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();newConversation();return;}
-  const sidebarOpen=mobileNavigation.matches&&$('app').classList.contains('sidebar-open');
+  const sidebarOpen=$('app').classList.contains('sidebar-open');
   const activityOpen=activityOverlay.matches&&$('toggle-activity').getAttribute('aria-expanded')==='true';
   if(e.key==='Escape') {if(sidebarOpen){e.preventDefault();setSidebar(false);}else if(activityOpen){e.preventDefault();setActivity(false);}return;}
   const drawer=sidebarOpen?$('workspace-sidebar'):activityOpen?$('activity-panel'):null;
@@ -786,7 +1108,6 @@ document.addEventListener('keydown',e=>{
   }
 });
 $('task-dialog').addEventListener('close',()=>{openTaskId=null;taskDetailRequest++;detailTaskFingerprint='';});
-mobileNavigation.addEventListener('change',()=>{if(!mobileNavigation.matches)$('app').classList.remove('sidebar-open');syncDrawers();});
 activityOverlay.addEventListener('change',()=>{render();});
 window.addEventListener('hashchange',()=>{const next=location.hash.slice(1);if(['chat','tasks','memory','history'].includes(next)&&next!==activeView)setView(next);});
 $('new-chat-shortcut').textContent=/Mac|iPhone|iPad/.test(navigator.platform)?'⌘ K':'Ctrl K';
@@ -794,17 +1115,38 @@ $('new-chat-shortcut').textContent=/Mac|iPhone|iPad/.test(navigator.platform)?'�
 // changes the viewport, without moving readers who scrolled up.
 const chatScroll = $('chat-scroll');
 let followingLatest = true;
-chatScroll.addEventListener('scroll', () => {
-  followingLatest = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 8;
-});
+function updateFollowState() {
+  const distance = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight;
+  followingLatest = distance < 8;
+  setHidden($('jump-latest'),distance < 120 || $('chat-column').classList.contains('is-empty'));
+}
+function jumpLatest() {
+  chatScroll.scrollTo({top:chatScroll.scrollHeight,behavior:'instant'});
+  updateFollowState();
+}
+$('jump-latest').onclick = ()=>{ jumpLatest(); $('message-input').focus({preventScroll:true}); };
+chatScroll.addEventListener('scroll',updateFollowState);
 new ResizeObserver(() => {
-  if (followingLatest) chatScroll.scrollTo({top: chatScroll.scrollHeight, behavior: 'instant'});
+  if (followingLatest) jumpLatest();
+  else updateFollowState();
 }).observe(chatScroll);
+enableSearch({$,button,el,api,setSidebar,activateConversation});
+const projects = projectBrowser({
+  $, api, button, el, dateLabel, setHidden, refresh, setSidebar, toast,
+  current:()=>({projects:state.projects,conversations:state.conversations,chat:state.conversations.find(c=>c.id===activeConversation)}),
+  activate:activateConversation, activateCreatedChat, chatTitle, newChat:newConversation
+});
+restoreDraft();
+restoreConnection();
 renderStarters();
 setView(activeView);
 refresh();
-const events=new EventSource('/api/events');
-events.addEventListener('open',()=>{markConnection(true);refresh();});
-events.addEventListener('change',()=>{snapshotLoaded=false;refresh();if(activeView==='history')loadHistory();});
-events.addEventListener('message',()=>{refresh();});
-events.addEventListener('error',()=>markConnection(false));
+let events;
+function connectEvents() {
+  events = new EventSource('/api/events');
+  events.addEventListener('open',refresh);
+  events.addEventListener('change',()=>{snapshotLoaded=false;refresh();if(activeView==='history')loadHistory();});
+  events.addEventListener('message',refresh);
+  events.addEventListener('error',()=>markConnection(false));
+}
+connectEvents();

@@ -227,3 +227,22 @@ test('legacy native settings migrate to Unkernel and cannot re-enable host execu
     assert.equal((await api(app, '/api/settings')).backend, 'unkernel');
   } finally { await app.close(); }
 });
+
+test('model setup keeps a saved key only for the original provider and endpoint',async t=>{
+  const dataDir=await mkdtemp(path.join(tmpdir(),'tonk-destination-'));
+  const app=await createApp({dataDir,port:0});
+  t.after(async()=>{await app.close();await rm(dataDir,{recursive:true,force:true});});
+  const save=data=>api(app,'/api/settings',{method:'PUT',data});
+  const original={provider:'openai',model:'test-model',apiKey:'local-fixture-key',baseUrl:'https://api.openai.com/v1'};
+  await save(original);
+  assert.equal((await save({model:'other',baseUrl:original.baseUrl+'/'})).hasApiKey,true);
+  for (const baseUrl of ['http://example.com','https://example.org/?key=invalid','https://user@example.com']) {
+    assert.equal((await request(app,'/api/settings',{method:'PUT',data:{baseUrl}})).status,400);
+    assert.equal(app.engine.store.publicSettings().hasApiKey,true);
+  }
+  assert.equal((await save({baseUrl:'https://example.org/v1'})).hasApiKey,false);
+  await save(original);
+  const local=await save({provider:'compatible',baseUrl:'http://localhost:11434/v1'});
+  assert.equal(local.hasApiKey,false);
+  assert.equal((await save({provider:'anthropic',apiKey:'second-fixture-key'})).baseUrl,'');
+});
