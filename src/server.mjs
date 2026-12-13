@@ -124,7 +124,11 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
             engine.reply(taskId, null, await body(req));
           } else if (action === 'reply') engine.reply(taskId, (await body(req)).content);
           else if (action === 'cancel') engine.cancel(taskId);
-          else if (action === 'resume') engine.resume(taskId);
+          else if (action === 'resume') {
+            const current = engine.store.get('tasks', taskId);
+            if (current.status === 'paused' && current.recurrence) return json(res, engine.resumeSchedule(taskId));
+            engine.resume(taskId);
+          }
           else return json(res, { error: 'Unknown task action' }, 404);
           return json(res, engine.publicTask(engine.store.get('tasks', taskId)));
         }

@@ -149,7 +149,7 @@ Keep credentials out of prompts and commands. Browser output can enter task hist
 - “Ask me which day works, then save a plan after I answer.”
 - “Delegate two independent approaches to organizing my notes, compare them, and write a recommendation.”
 - “Open https://example.com and describe the page.”
-- Use **+ → Schedule** in the composer to choose a future start time. Remove the schedule with **×** to send immediately.
+- Use **+ → Schedule** in the composer to choose a future start time. Remove the schedule with **×** to send immediately. The repeat menu can run the task every hour, every day at that time, or every week at that time (in this browser's timezone). A repeating task shows its next start in the task list; **Pause** suspends the series and **Resume** starts it again from the next occurrence.
 
 Generated files can be downloaded from task details. Tasks show live command records and separate verification evidence. Memory can be searched, edited, and removed in the UI.
 
@@ -169,7 +169,7 @@ The interface uses the existing tonk tank mark, forest-green navigation, and ora
 | --- | --- |
 | Chat | Responsive desktop/mobile interface; conversations; question replies; live activity; artifacts; settings. |
 | Model | A single `bash` tool; real provider requests; bounded recent context; full transcripts on disk; screenshot delivery as image content. |
-| Tasks | SQLite-backed queue, parent/child relationships, persisted questions, scheduled start times, cancellation, restart recovery. |
+| Tasks | SQLite-backed queue, parent/child relationships, persisted questions, scheduled start times, recurring schedules, pause/resume, cancellation, restart recovery. |
 | Delegation | Independent workspaces, shared readable memory, configurable worker concurrency, completion events waking parents. |
 | Memory | Automatic command episodes and before/after workspace snapshots; explicitly curated facts; Git history and historical file lookup. |
 | Verification | Actual verification-command exit/output/revision records; evidence marked stale after later file changes or unavailable snapshots. |
@@ -191,6 +191,12 @@ The default is three concurrent workers, configurable from one to eight. Delegat
 
 - Queued tasks and questions survive restart.
 - Scheduled tasks run when due, or after the service returns if the time was missed.
+- A recurring task keeps one durable record and re-queues itself after each completed occurrence, so occurrences never overlap or multiply. Each run posts its result to the chat.
+- Occurrences missed while the service was down are started once when it returns; the stale backlog is skipped and the next grid occurrence is scheduled from the anchor, not from "now". An occurrence can also be skipped when it starts too late (`skip-if-late`).
+- An occurrence in flight when the service stops is skipped, never replayed; the series continues from the next occurrence.
+- A failed occurrence re-queues the next one with the error kept on the task. Three consecutive failures pause the series and post a chat note, so a transient outage cannot end the series and a broken prompt cannot loop silently.
+- Clock-time repeats (daily/weekly) follow their named timezone across DST changes. A wall time that does not exist on a spring-forward day is skipped to the next matching day. Cancelling a pending occurrence pauses the series; resume continues from the next occurrence. Cancelling a running occurrence stops the series for good. Cancelling a parent pauses its queued recurring children rather than deleting them.
+- A model can schedule repeats itself: `tonk schedule every '2 hours' 'outcome'`, `tonk schedule every 'thursday at 5pm in America/New_York' 'outcome'`, `tonk schedule every 'monday-saturday at 6pm' 'outcome'` (host timezone when no `in <zone>` is given). Weekday ranges, comma lists, "weekday" and "weekend" are supported; unclear day specs are rejected, never partially matched. Options: `at 'ISO-8601 start'`, `skip-if-late MINUTES`.
 - Parents reconcile completed children at startup, recovering a missed wake event.
 - An in-flight task becomes **interrupted**; an unfinished command has an **unknown** outcome. It is never blindly replayed.
 - Explicit resume tells the model to inspect recorded and external state before acting again.

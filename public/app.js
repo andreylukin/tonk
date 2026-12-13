@@ -87,7 +87,16 @@ const activityOverlay = matchMedia('(max-width: 1120px)');
 function needsAttention(task) { return (task.status === 'waiting' && Boolean(task.question)) || ['failed','interrupted','paused'].includes(task.status); }
 function taskPriority(task) { return task.status==='waiting'&&task.question ? 0 : needsAttention(task) ? 1 : ['running','queued','waiting'].includes(task.status) ? 2 : 3; }
 function sortedTasks(tasks) { return [...tasks].sort((a,b) => taskPriority(a)-taskPriority(b) || String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt))); }
-function composerDraft() { return {text:$('message-input').value, schedule:$('schedule-input').value, scheduleOpen:!$('schedule-field').classList.contains('hidden'), replyTarget, dismissedReplyTarget, newTaskIntent}; }
+function composerDraft() { return {text:$('message-input').value, schedule:$('schedule-input').value, repeat:$('repeat-input').value, scheduleOpen:!$('schedule-field').classList.contains('hidden'), replyTarget, dismissedReplyTarget, newTaskIntent}; }
+function recurrenceFor(repeat, date) {
+  if (!repeat) return null;
+  if (repeat === 'hourly') return {kind:'interval', every:1, unit:'hours'};
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const time = String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0');
+  if (repeat === 'daily') return {kind:'daily', time, timezone};
+  if (repeat === 'weekly') return {kind:'weekly', time, timezone, weekday:date.getDay()};
+  return null;
+}
 function clearDraft(id) {
   conversationDrafts.delete(id);
   try { sessionStorage.removeItem('tonk.draft.'+id); } catch { /* Storage can be restricted. */ }
@@ -123,6 +132,7 @@ function restoreDraft() {
   const draft = readDraft(activeConversation);
   $('message-input').value = draft.text || '';
   $('schedule-input').value = draft.schedule || '';
+  $('repeat-input').value = draft.repeat || '';
   setHidden($('schedule-field'), !draft.scheduleOpen);
   replyTarget = draft.replyTarget || null;
   dismissedReplyTarget = draft.dismissedReplyTarget || null;
@@ -611,8 +621,11 @@ function inlineStatus(task) {
   } else if (task.status==='cancelled') {
     if (task.waitReason==='integration') return null;
     row.append(el('span','','Task cancelled.'));
+  } else if (task.status==='paused' && task.recurrence) {
+    row.append(icon('clock'), el('span','','Repeats '+task.recurrence.label+' · paused'),action('Resume','resume'));
   } else if (task.scheduledAt) {
-    row.append(icon('clock'), el('span','','Scheduled for '+dateLabel(task.scheduledAt,true)),action('Cancel','cancel'));
+    const repeats = task.recurrence ? ' · repeats '+task.recurrence.label : '';
+    row.append(icon('clock'), el('span','','Scheduled for '+dateLabel(task.scheduledAt,true)+repeats),action(task.recurrence?'Pause':'Cancel','cancel'));
   } else if (['running','queued'].includes(task.status)) {
     row.classList.add('working-line');
     const dots=el('span','working-dots');
@@ -838,7 +851,8 @@ function taskCard(task, showConversation = false) {
     if(context)card.append(el('p','task-card-context',context));
   }
   const actions=el('div','task-card-actions');
-  if (task.scheduledAt && task.status === 'queued') card.append(el('p','task-card-result',`Starts ${dateLabel(task.scheduledAt,true)}`));
+  if (task.scheduledAt && task.status === 'queued') card.append(el('p','task-card-result',`Starts ${dateLabel(task.scheduledAt,true)}${task.recurrence?' · repeats '+task.recurrence.label:''}`));
+  if (task.status === 'paused' && task.recurrence) card.append(el('p','task-card-result',`Repeats ${task.recurrence.label} · paused`));
   if (['integration','a2ui'].includes(task.waitReason) && task.status === 'waiting') {
     actions.append(button('View in chat','view-request',async () => {
       if ($('task-dialog').open) $('task-dialog').close();
@@ -908,7 +922,7 @@ function renderTasks() {
   }
   restoreReplyFocus(focused);
 }
-async function taskAction(id,action) { const task=state.tasks.find(t=>t.id===id);if(action==='resume'&&task?.status==='interrupted'&&!confirm('This task was interrupted. Review its commands for actions that may already have happened before resuming. Resume this task?'))return;try { await api(`/api/tasks/${encodeURIComponent(id)}/${action}`,{method:'POST',body:{}});toast(action==='cancel'?'Task cancelled.':'Task resumed.');await refresh();if($('task-dialog').open)openTask(id); } catch(err){toast(err.message,true);} }
+async function taskAction(id,action) { const task=state.tasks.find(t=>t.id===id);if(action==='resume'&&task?.status==='interrupted'&&!confirm('This task was interrupted. Review its commands for actions that may already have happened before resuming. Resume this task?'))return;try { const updated=await api(`/api/tasks/${encodeURIComponent(id)}/${action}`,{method:'POST',body:{}});const notice=action==='cancel'?(updated?.status==='paused'?'Repeating task paused. Resume it anytime.':'Task cancelled.'):(updated?.recurrence?'Repeating task resumed.':'Task resumed.');toast(notice);await refresh();if($('task-dialog').open)openTask(id); } catch(err){toast(err.message,true);} }
 function renderMemories() {
   const query=$('memory-search').value.toLowerCase().trim();const memories=state.memories.filter(m=>`${m.title} ${m.content} ${(m.tags||[]).join(' ')}`.toLowerCase().includes(query));const list=$('memory-list');list.replaceChildren();
   if(!memories.length){list.append(empty('memory',query?'No matching memories.':'No memories yet.',query?'Try a different word or phrase.':'Add a preference here or ask tonk to remember it in chat.'));return;}
@@ -1014,7 +1028,8 @@ $('chat-form').addEventListener('submit',async(e)=>{
     $('schedule-input').focus();
     return;
   }
-  if(scheduledValue){const date=new Date(scheduledValue);if(!Number.isFinite(+date)||+date<=Date.now()){toast('Choose a start time in the future.',true);return;}scheduledAt=date.toISOString();}
+  let recurrence=null;
+  if(scheduledValue){const date=new Date(scheduledValue);if(!Number.isFinite(+date)||+date<=Date.now()){toast('Choose a start time in the future.',true);return;}scheduledAt=date.toISOString();recurrence=recurrenceFor($('repeat-input').value,date);}
   const submittedDraft=composerDraft();
   const isSubmittedDraft=draft=>draft&&Object.keys(submittedDraft).every(key=>{
     if(draft[key]===submittedDraft[key])return true;
@@ -1032,15 +1047,15 @@ $('chat-form').addEventListener('submit',async(e)=>{
       if(conversationGeneration===generation && activeConversation===null){activeConversation=sentConversation;rememberChat(sentConversation);}
     }
     if(targetReply&&!scheduledAt)await api(`/api/tasks/${encodeURIComponent(targetReply)}/reply`,{method:'POST',body:{content}});
-    else await api('/api/chat',{method:'POST',body:{conversationId:sentConversation,content,...scheduledAt?{scheduledAt}:{}}});
+    else await api('/api/chat',{method:'POST',body:{conversationId:sentConversation,content,...scheduledAt?{scheduledAt}:{},...recurrence?{recurrence}:{}}});
     const stored=conversationDrafts.get(sentConversation);
     if(isSubmittedDraft(stored))clearDraft(sentConversation);
     // A response may arrive after the user switches chats or starts another draft.
     if(activeConversation===sentConversation&&isSubmittedDraft(composerDraft())){
       replyTarget=null;dismissedReplyTarget=null;newTaskIntent=false;
-      $('message-input').value='';resizeComposer();$('schedule-input').value='';setHidden($('schedule-field'),true);saveDraft();
+      $('message-input').value='';resizeComposer();$('schedule-input').value='';$('repeat-input').value='';setHidden($('schedule-field'),true);saveDraft();
     }
-    await refresh();if(scheduledAt)toast(`Scheduled for ${dateLabel(scheduledAt,true)}.`);
+    await refresh();if(scheduledAt)toast(`Scheduled for ${dateLabel(scheduledAt,true)}${recurrence?' · repeats':''}.`);
   }catch(err){toast(err.message,true);}finally{submitting=false;$('send-button').disabled=false;if(activeConversation===sentConversation&&activeView==='chat'&&!document.querySelector('dialog[open]'))$('message-input').focus();}
 });
 $('message-input').addEventListener('input',()=>{resizeComposer();saveDraft();});
@@ -1084,6 +1099,7 @@ $('schedule-button').addEventListener('click',()=>{
 $('schedule-input').addEventListener('input',saveDraft);
 $('clear-schedule').addEventListener('click',()=>{
   $('schedule-input').value='';
+  $('repeat-input').value='';
   setHidden($('schedule-field'),true);
   saveDraft();
   updateSendButton();

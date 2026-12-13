@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { Store, id, now, atomicWrite } from './store.mjs';
+import { parseRecurrence, validateRule, describeRule, firstOccurrence } from './recurrence.mjs';
 import { Runtime } from './runtime.mjs';
 import { complete, compactContext, buildSystemPrompt } from './model.mjs';
 import { WebTools } from './web.mjs';
@@ -31,7 +32,14 @@ export class Engine extends EventEmitter {
     this.runtime = runtime || new Runtime({ dataDir: this.store.dataDir, hostCommand: request => this.command(request.taskId, request.args, request) });
     this.web = web || new WebTools({ dataDir: this.store.dataDir });
     this.web.on?.('change', () => { if (!this.closed) this.emit('change'); });
-    for (const task of this.store.list('tasks', t => t.status === 'running')) {
+    for (const task of this.store.list('tasks', t => t.status === 'running' || (t.status === 'interrupted' && t.recurrence))) {
+      if (task.recurrence) {
+        // Never replay a recurring occurrence that was mid-flight at shutdown:
+        // its side effects are unknown. Skip it and continue the series. This
+        // also revives series stranded as 'interrupted' by an older version.
+        this.skipOccurrence(task, 'interrupted');
+        continue;
+      }
       this.store.patch('tasks', task.id, { status: 'interrupted', error: 'The service stopped during execution. Review recorded actions before resuming; commands will not be replayed automatically.' });
       this.store.event('task.interrupted', task.id, { reason: 'service_restart' });
     }
@@ -40,6 +48,13 @@ export class Engine extends EventEmitter {
     this.wakeParents();
   }
   changed(type, taskId = null, detail = {}) { this.store.event(type, taskId, detail); this.emit('change'); }
+  skipOccurrence(task, reason, extra = {}) {
+    const anchor = Date.parse(task.recurrenceAnchor || task.scheduledFor || task.createdAt);
+    const scheduledAt = new Date(firstOccurrence(task.recurrence, anchor, Date.now())).toISOString();
+    this.store.patch('tasks', task.id, { status: 'queued', scheduledAt, scheduledFor: scheduledAt, error: null, question: null, waitReason: null, waitRequest: null, pendingImage: null });
+    this.store.event('task.occurrence_skipped', task.id, { reason, scheduledAt, ...extra });
+    return scheduledAt;
+  }
   createConversation(projectId = null) {
     const chat = createChat(this.store,projectId);
     this.emit('change');
@@ -50,17 +65,20 @@ export class Engine extends EventEmitter {
     this.emit('change');
     return result;
   }
-  createTask({ conversationId, content, parentId = null, scheduledAt = null }) {
+  createTask({ conversationId, content, parentId = null, scheduledAt = null, recurrence = null }) {
     const conversation = this.store.get('conversations', conversationId);
     if (!conversation) throw new Error('Conversation not found');
     if (typeof content !== 'string' || !content.trim() || content.length > 100000) throw new Error('Enter a message of up to 100,000 characters');
-    if (scheduledAt && (!Number.isFinite(Date.parse(scheduledAt)) || Date.parse(scheduledAt) <= Date.now())) throw new Error('Choose a future date and time');
+    if (recurrence) recurrence = { ...validateRule(recurrence), label: describeRule(recurrence) };
+    if (scheduledAt && (!Number.isFinite(Date.parse(scheduledAt)) || (!recurrence && Date.parse(scheduledAt) <= Date.now()))) throw new Error('Choose a future date and time');
+    if (recurrence && !scheduledAt) scheduledAt = new Date(firstOccurrence(recurrence, Date.now(), Date.now())).toISOString();
     const parent = parentId ? this.store.get('tasks', parentId) : null;
     if (parentId && (!parent || parent.conversationId !== conversationId)) throw new Error('Parent task not found');
     if (this.store.list('tasks', t => !TERMINAL.has(t.status)).length >= 100) throw new Error('There are already 100 open tasks. Finish or cancel some work first.');
     const taskId = id();
     const prior = !parentId ? this.store.list('messages', m => m.conversationId === conversationId).slice(-20).map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })) : [];
     const task = { id: taskId, conversationId, parentId, rootId: parent?.rootId || taskId, title: content.trim().slice(0, 80), prompt: content.trim(), status: 'queued', result: null, error: null, question: null, waitReason: null, waitRequest: null, awaitedIds: [], scheduledAt, scheduledFor: scheduledAt, createdAt: now(), updatedAt: now(), transcript: [...prior, { role: 'user', content: content.trim() }], evidence: [], actionCount: 0, actionBudget: MAX_ACTIONS, verification: 'unchecked' };
+    if (recurrence) Object.assign(task, { recurrence, recurrenceAnchor: scheduledAt });
     const project = parent ? parent.project : conversation.projectId && this.store.get('projects',conversation.projectId);
     if (project) task.project = project;
     // A standalone connect request works even before a model is configured.
@@ -111,6 +129,13 @@ export class Engine extends EventEmitter {
     const queue = this.store.list('tasks', t => t.status === 'queued' && !this.active.has(t.id));
     for (const task of queue) {
       if (task.scheduledAt && Date.parse(task.scheduledAt) > Date.now()) continue;
+      if (task.recurrence?.skipIfLateMinutes && task.scheduledAt && Date.now() - Date.parse(task.scheduledAt) > task.recurrence.skipIfLateMinutes * 60000) {
+        // The occurrence is too stale to be useful; skip to the next grid point.
+        this.skipOccurrence(task, 'stale', { missed: task.scheduledAt });
+        this.emit('change');
+        this.kick(); // re-arm the wake timer for the rescheduled occurrence
+        continue;
+      }
       if (this.active.size >= settings.maxWorkers) break;
       const controller = new AbortController();
       this.active.set(task.id, controller);
@@ -144,9 +169,21 @@ export class Engine extends EventEmitter {
         if (!response.toolCalls?.length) {
           if (!response.text?.trim()) throw new Error('The model returned an empty response. Check model/tool support in Settings.');
           this.store.transaction(() => {
-            this.store.patch('tasks', taskId, { status: 'completed', result: response.text, waitRequest: null });
+            this.store.patch('tasks', taskId, { status: 'completed', result: response.text, waitRequest: null, consecutiveFailures: 0, lastError: null });
             if (!task.parentId || task.scheduledFor) this.store.message(task.conversationId, 'assistant', response.text, taskId);
             this.store.event('task.completed', taskId, { title: task.title, verification: task.verification });
+            if (task.recurrence) {
+              // Re-queue the same task for its next occurrence instead of
+              // spawning a copy, so a series can never overlap or multiply.
+              // The grid is anchored at the first occurrence, and the next
+              // run is the first grid point after now: a service that was
+              // down for several occurrences starts only the latest one once
+              // it returns, never a back-to-back burst of stale runs.
+              const anchor = Date.parse(task.recurrenceAnchor || task.scheduledFor || task.createdAt);
+              const scheduledAt = new Date(firstOccurrence(task.recurrence, anchor, Date.now())).toISOString();
+              this.store.patch('tasks', taskId, { status: 'queued', scheduledAt, scheduledFor: scheduledAt, result: null });
+              this.store.event('task.rescheduled', taskId, { scheduledAt, repeats: describeRule(task.recurrence) });
+            }
           });
           this.store.saveTranscript(this.store.get('tasks', taskId));
           this.emit('change'); this.wakeParents(taskId); return;
@@ -189,8 +226,30 @@ export class Engine extends EventEmitter {
       }
     } catch (error) {
       if (this.closed || controller.signal.aborted) return;
-      this.store.patch('tasks', taskId, { status: 'failed', error: this.redact(error.message, token) });
-      this.changed('task.failed', taskId, { error: this.redact(error.message, token) }); this.wakeParents(taskId);
+      const message = this.redact(error.message, token);
+      const task = this.store.get('tasks', taskId);
+      if (task?.recurrence) {
+        // A failed occurrence must not silently end the series. Re-queue the
+        // next grid point; after several consecutive failures, pause and say
+        // so in chat rather than looping on a permanently broken prompt.
+        const failures = (task.consecutiveFailures || 0) + 1;
+        if (failures >= 3) {
+          this.store.transaction(() => {
+            this.store.patch('tasks', taskId, { status: 'paused', scheduledAt: null, scheduledFor: null, consecutiveFailures: failures, lastError: message, error: message });
+            this.store.message(task.conversationId, 'assistant', `This repeating task paused after ${failures} consecutive failed runs. Last error: ${message.slice(0, 300)}. Resume it from Work when the cause is fixed.`, taskId);
+            this.store.event('task.series_paused', taskId, { reason: 'consecutive_failures', failures, error: message.slice(0, 500) });
+          });
+        } else {
+          const anchor = Date.parse(task.recurrenceAnchor || task.scheduledFor || task.createdAt);
+          const scheduledAt = new Date(firstOccurrence(task.recurrence, anchor, Date.now())).toISOString();
+          this.store.patch('tasks', taskId, { status: 'queued', scheduledAt, scheduledFor: scheduledAt, consecutiveFailures: failures, lastError: message, error: message });
+          this.store.event('task.occurrence_failed', taskId, { failures, error: message.slice(0, 500), next: scheduledAt });
+        }
+        this.emit('change'); this.wakeParents(taskId);
+        return;
+      }
+      this.store.patch('tasks', taskId, { status: 'failed', error: message });
+      this.changed('task.failed', taskId, { error: message }); this.wakeParents(taskId);
     } finally {
       const state = this.store.get('tasks', taskId)?.status;
       await Promise.allSettled([
@@ -301,6 +360,13 @@ export class Engine extends EventEmitter {
   cancel(taskId) {
     const task = this.store.get('tasks', taskId);
     if (!task) throw new Error('Task not found');
+    if (task.recurrence && task.status === 'queued') {
+      // Cancelling a pending occurrence of a repeating task pauses the series;
+      // resume starts it again from the next occurrence.
+      this.store.patch('tasks', taskId, { status: 'paused', scheduledAt: null, scheduledFor: null });
+      this.changed('task.paused', taskId, { repeats: describeRule(task.recurrence) });
+      return;
+    }
     if (TERMINAL.has(task.status)) return;
     if (task.waitReason === 'integration') {
       const prompt = this.store.list('messages',m => m.taskId === taskId && m.content === task.question && m.role === 'assistant').at(-1);
@@ -312,6 +378,16 @@ export class Engine extends EventEmitter {
     this.web.releaseTask?.(taskId).catch(() => {});
     for (const child of this.store.list('tasks', t => t.parentId === taskId && !TERMINAL.has(t.status))) this.cancel(child.id);
     this.changed('task.cancelled', taskId); this.wakeParents(taskId);
+  }
+  resumeSchedule(taskId) {
+    const task = this.store.get('tasks', taskId);
+    if (!task || task.status !== 'paused' || !task.recurrence) throw new Error('Only a paused repeating task can be resumed');
+    const anchor = task.recurrence.kind === 'interval' ? Date.parse(task.recurrenceAnchor || task.createdAt) : Date.parse(task.createdAt);
+    const scheduledAt = new Date(firstOccurrence(task.recurrence, anchor, Date.now())).toISOString();
+    this.store.patch('tasks', taskId, { status: 'queued', scheduledAt, scheduledFor: scheduledAt, consecutiveFailures: 0, error: null });
+    this.changed('task.schedule_resumed', taskId, { scheduledAt });
+    this.kick();
+    return this.publicTask(this.store.get('tasks', taskId));
   }
   wakeParents() {
     for (const parent of this.store.list('tasks', t => t.status === 'waiting' && t.waitReason === 'children')) {
@@ -366,7 +442,30 @@ export class Engine extends EventEmitter {
       return surface ? 'Displayed.' : 'Surface deleted.';
     }
     if (area === 'ask') { const question = args.slice(1).join(' ').trim(); if (!question) throw new Error('A question is required'); this.store.patch('tasks', taskId, { waitRequest: { type: 'question', question } }); return 'Question saved. This turn will suspend after the command; the answer resumes this task.'; }
-    if (area === 'schedule') { const scheduled = this.createTask({ conversationId: task.conversationId, content: args.slice(2).join(' '), scheduledAt: operation, parentId: taskId }); return text({ id: scheduled.id, scheduledAt: scheduled.scheduledAt }); }
+    if (area === 'schedule') {
+      if (operation === 'every') {
+        // tonk schedule every 'RULE' [in 'IANA/timezone'] [at 'ISO-8601 start'] [skip-if-late MINUTES] 'TASK'
+        const [ruleText, ...tail] = rest;
+        const rule = parseRecurrence(ruleText);
+        let scheduledAt;
+        while (tail.length) {
+          if (tail[0] === 'in') {
+            if (!tail[1]) throw new Error('Name an IANA timezone after "in", for example in America/New_York');
+            rule.timezone = tail[1]; tail.splice(0, 2);
+          } else if (tail[0] === 'at') {
+            if (!tail[1] || !Number.isFinite(Date.parse(tail[1]))) throw new Error('Use an ISO-8601 timestamp with timezone after "at"');
+            scheduledAt = new Date(Date.parse(tail[1])).toISOString(); tail.splice(0, 2);
+          } else if (tail[0] === 'skip-if-late') {
+            if (!tail[1] || !Number.isFinite(Number(tail[1]))) throw new Error('Give skip-if-late a number of minutes');
+            rule.skipIfLateMinutes = Number(tail[1]); tail.splice(0, 2);
+          } else break;
+        }
+        if (rule.kind !== 'interval' && !rule.timezone) rule.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        const recurring = this.createTask({ conversationId: task.conversationId, content: tail.join(' '), scheduledAt, recurrence: rule, parentId: taskId });
+        return text({ id: recurring.id, scheduledAt: recurring.scheduledAt, repeats: describeRule(rule) });
+      }
+      const scheduled = this.createTask({ conversationId: task.conversationId, content: args.slice(2).join(' '), scheduledAt: operation, parentId: taskId }); return text({ id: scheduled.id, scheduledAt: scheduled.scheduledAt });
+    }
     if (area === 'verify') { const command = args.slice(1).join(' '); if (!command) throw new Error('Provide a verification command'); this.store.patch('tasks', taskId, { pendingVerifier: command }); return 'Check registered. The host will run it after this invocation and attach its actual result. This acknowledgement is not evidence.'; }
     if (area === 'task') { const other = this.store.get('tasks', operation || taskId); if (!other || other.rootId !== task.rootId) throw new Error('Task not found in this goal'); return text(this.publicTask(other)); }
     if (area === 'history') {
@@ -390,12 +489,17 @@ export class Engine extends EventEmitter {
       }
       return text(result);
     }
-    if (area === 'help' || !area) return 'tonk mcp list|connect SERVER|tools SERVER|call SERVER TOOL JSON\ntonk memory list|search QUERY|get ID [--at REV]|history [ID]|write --title TITLE --content CONTENT [--tags a,b] [--id ID]\ntonk delegate TASK\ntonk wait [CHILD_ID ...]\ntonk a2ui JSON\ntonk ask QUESTION\ntonk schedule ISO_TIME TASK\ntonk verify CHECK_COMMAND\ntonk task [ID]\ntonk history list [TASK_ID]|read COMMAND_ID|files REV|show REV PATH\ntonk web read URL|search QUERY\ntonk browser open URL|snapshot|find TEXT|text|click REF|fill REF TEXT|type REF TEXT|press KEY|scroll PIXELS|wait TEXT|act JSON|upload REF FILE|download REF FILE|screenshot|tabs|new [URL]|switch TAB|close';
+    if (area === 'help' || !area) return 'tonk mcp list|connect SERVER|tools SERVER|call SERVER TOOL JSON\ntonk memory list|search QUERY|get ID [--at REV]|history [ID]|write --title TITLE --content CONTENT [--tags a,b] [--id ID]\ntonk delegate TASK\ntonk wait [CHILD_ID ...]\ntonk a2ui JSON\ntonk ask QUESTION\ntonk schedule ISO_TIME TASK\ntonk schedule every N minutes|hours|days|weeks [at ISO_TIME] TASK\ntonk schedule every day|WEEKDAYS at HH:MM [in TZ] [at ISO_TIME] [skip-if-late MINUTES] TASK\ntonk verify CHECK_COMMAND\ntonk task [ID]\ntonk history list [TASK_ID]|read COMMAND_ID|files REV|show REV PATH\ntonk web read URL|search QUERY\ntonk browser open URL|snapshot|find TEXT|text|click REF|fill REF TEXT|type REF TEXT|press KEY|scroll PIXELS|wait TEXT|act JSON|upload REF FILE|download REF FILE|screenshot|tabs|new [URL]|switch TAB|close';
     throw new Error('Unknown command. Run tonk help.');
   }
   async close() {
     this.closed = true; clearTimeout(this.timer);
-    for (const [key, controller] of this.active) { if (this.store.get('tasks', key)?.status === 'running') this.store.patch('tasks', key, { status: 'interrupted', error: 'Service stopped; inspect actions before resuming.' }); controller.abort(); }
+    for (const [key, controller] of this.active) {
+      const task = this.store.get('tasks', key);
+      if (task?.status === 'running' && task.recurrence) this.skipOccurrence(task, 'interrupted');
+      else if (task?.status === 'running') this.store.patch('tasks', key, { status: 'interrupted', error: 'Service stopped; inspect actions before resuming.' });
+      controller.abort();
+    }
     await this.runtime.close(); await this.web.close();
     // Await in-flight cancellation before closing SQLite.
     while (this.active.size) await new Promise(resolve => setTimeout(resolve, 10));
