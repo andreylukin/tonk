@@ -67,7 +67,7 @@ export class Engine extends EventEmitter {
     const shortcut = !parentId && !scheduledAt && connectionShortcut(content);
     if (shortcut) {
       const server = shortcut;
-      const connected = this.integrations.servers.has(server);
+      const connected = this.integrations.isConnected(server);
       Object.assign(task, { connectionOnly:true, status:connected?'completed':'waiting',
         result:connected ? mcpLabel(server) + ' is already connected.' : null,
         waitReason:connected?null:'integration', question:connected?null:mcpQuestion(server),
@@ -333,7 +333,7 @@ export class Engine extends EventEmitter {
       const [server] = rest;
       if (rest.length !== 1 || !/^[a-z][a-z0-9-]{0,39}$/.test(server) || ['chrome','tonk'].includes(server))
         throw new Error('Use tonk mcp connect SERVER with a lowercase name only.');
-      if (this.integrations.servers.has(server)) return server + ' is already connected.';
+      if (this.integrations.isConnected(server)) return server + ' is already connected.';
       this.store.patch('tasks',taskId,{waitRequest:{type:'integration',question:mcpQuestion(server),connection:{server,nonce:id()}}});
       return 'Connection requested in chat. The task will resume automatically after approval.';
     }
