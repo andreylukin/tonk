@@ -92,14 +92,14 @@ export class Store {
   settings() {
     let disk = {};
     try { disk = JSON.parse(readFileSync(join(this.dataDir, 'settings.json'), 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    return { provider: process.env.TONK_PROVIDER || 'openai', model: process.env.TONK_MODEL || '', baseUrl: process.env.TONK_BASE_URL || '', backend: 'native', maxWorkers: 3, ...disk, ...(process.env.TONK_API_KEY ? { apiKey: process.env.TONK_API_KEY } : {}) };
+    return { provider: process.env.TONK_PROVIDER || 'openai', model: process.env.TONK_MODEL || '', baseUrl: process.env.TONK_BASE_URL || '', maxWorkers: 3, ...disk, backend: 'unkernel', ...(process.env.TONK_API_KEY ? { apiKey: process.env.TONK_API_KEY } : {}) };
   }
   publicSettings() { const { apiKey, ...safe } = this.settings(); return { ...safe, hasApiKey: !!apiKey, keyFromEnvironment: !!process.env.TONK_API_KEY }; }
   saveSettings(input) {
     const settings = this.settings();
     for (const field of ['provider', 'model', 'baseUrl', 'backend']) if (input[field] !== undefined) settings[field] = String(input[field]).trim();
     if (!['openai', 'anthropic', 'compatible'].includes(settings.provider)) throw new Error('Unsupported provider');
-    if (!['native', 'unkernel'].includes(settings.backend)) throw new Error('Unsupported worker backend');
+    if (settings.backend !== 'unkernel') throw new Error('Unsupported worker backend');
     if (input.maxWorkers !== undefined) settings.maxWorkers = Math.max(1, Math.min(8, Math.floor(Number(input.maxWorkers) || 3)));
     if (typeof input.apiKey === 'string' && input.apiKey.trim()) settings.apiKey = input.apiKey.trim();
     if (input.clearApiKey) delete settings.apiKey;

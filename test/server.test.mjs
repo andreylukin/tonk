@@ -26,12 +26,12 @@ function waitForTask(app, taskId, status) {
       if (task?.status === status) return done(null,task);
       if (task?.status === 'failed') done(new Error(task.error || 'Task failed'));
     };
-    const timer = setTimeout(() => done(new Error(`Timed out waiting for ${status}: ${JSON.stringify(app.engine.store.get('tasks',taskId))}`)),12000);
+    const timer = setTimeout(() => done(new Error(`Timed out waiting for ${status}: ${JSON.stringify(app.engine.store.get('tasks',taskId))}`)),60000);
     app.engine.on('change',check); check();
   });
 }
 async function configure(app, extra = {}) {
-  return api(app,'/api/settings',{method:'PUT',data:{provider:'compatible',model:'deterministic-test-fixture',backend:'native',...extra}});
+  return api(app,'/api/settings',{method:'PUT',data:{provider:'compatible',model:'deterministic-test-fixture',backend:'unkernel',...extra}});
 }
 
 test('real HTTP/CLI loop records memory and checks, pauses for an answer, resumes, downloads an artifact and survives restart', async t => {
@@ -143,13 +143,14 @@ test('a browser handoff keeps the task and session open through window controls 
     isClosed: () => closed,
     async goto(url) { assert.equal(url, 'https://accounts.example.test/login'); navigationCount++; },
     async bringToFront() {},
-    async evaluate() { snapshots++; return []; },
+    async ariaSnapshot() { snapshots++; return signedIn ? 'Inbox fixture' : 'Sign in fixture'; },
     async screenshot({ path: file }) { await writeFile(file, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=', 'base64')); },
     locator: () => ({ innerText: async () => signedIn ? 'Inbox fixture' : 'Sign in fixture' }),
     url: () => 'https://accounts.example.test/login',
     title: async () => signedIn ? 'Inbox fixture' : 'Sign in fixture',
   };
-  context.pages = () => closed ? [] : [page];
+  context.newPage = async () => page;
+  context.pages = () => [];
   context.close = async () => { if (!closed) { closed = true; closeCount++; context.emit('close'); signalClosed(); } };
   context.newCDPSession = async target => {
     assert.equal(target, page);
@@ -210,4 +211,19 @@ test('a browser handoff keeps the task and session open through window controls 
   const staleControl = await request(app, `/api/tasks/${task.id}/browser`, { method: 'POST', data: { action: 'show' } });
   assert.equal(staleControl.status, 400);
   assert.match((await staleControl.json()).error, /no active browser window/);
+});
+
+test('legacy native settings migrate to Unkernel and cannot re-enable host execution', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'tonk-settings-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  await writeFile(path.join(dataDir, 'settings.json'), JSON.stringify({ backend: 'native', maxWorkers: 2 }));
+  const app = await createApp({ dataDir, port: 0 });
+  try {
+    const settings = await api(app, '/api/settings');
+    assert.equal(settings.backend, 'unkernel');
+    assert.equal(settings.maxWorkers, 2);
+    const rejected = await request(app, '/api/settings', { method: 'PUT', data: { backend: 'native' } });
+    assert.equal(rejected.status, 400);
+    assert.equal((await api(app, '/api/settings')).backend, 'unkernel');
+  } finally { await app.close(); }
 });

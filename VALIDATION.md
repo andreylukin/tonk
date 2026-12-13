@@ -1,6 +1,40 @@
 # Implementation validation
 
-## Automated checks actually run
+## Unkernel and Chrome update
+
+The cloud run used Node.js 24, system Chromium, the pinned Playwright release, Unkernel Debian and the ARM64 OpenAI MCPFS driver.
+
+- `TONK_TEST_UNKERNEL=1 npm test` passed all 130 tests with no skips.
+- `npm run test:wasm` passed the standalone Linux guest smoke test.
+- `npm run test:browser` passed the desktop and mobile Chromium smoke test.
+
+The Chrome tests use a local website. They verify frame references, stale reference rejection, persistent profile data, task tab boundaries, manual handoff and input gating. A real guest opens a page over MCPFS, clicks a button, reads the changed snapshot, transfers a file in both directions and reads a PNG. Another test restores a guest across a runtime restart and exercises the reconnected command bridge.
+
+Browser setup tests check profile locking, launch failures, environment filtering, local request checks, restored tab isolation and native launch arguments. A Chromium fixture persists a harmless site preference between setup and a task. The UI smoke test simulates window closure to check that settings update and drafts survive.
+
+These checks do not cover installation of password manager extensions, live third-party sign-in, paid model inference or the native desktop window manager.
+
+## Browser exploration and recovery
+
+The Node suite includes 16 real Chromium journeys, 37 guest and MCP checks, 16 seeded schedules of 30 steps each, and all eight combinations of recorded results for a three-call interrupted batch. Run a single seed with `node --test --test-name-pattern='seed 12$' test/workflow-properties.test.mjs`. The Playwright smoke test also blocks state refreshes during conversation creation to reproduce a selection race found by Bombadil. It checks theme persistence, contrast on the welcome screen, mobile layout and draft preservation.
+
+Run `npm ci` with development dependencies and install Chromium. Set `TONK_CHROMIUM_PATH` to the browser executable when Chrome is outside the normal search path. [Bombadil 0.8.1](https://github.com/antithesishq/bombadil/releases/tag/v0.8.1) runs locally under the MIT license. No Antithesis account is required.
+
+```sh
+npm run test:bombadil
+npm run test:bombadil -- --scenario phone --duration 30s
+# Use a run.bin path printed by the runner
+npx --no-install bombadil browser inspect test-results/bombadil-phone-EXAMPLE/run.bin
+npm run test:bombadil -- --replay test-results/bombadil-phone-EXAMPLE/run.bin
+```
+
+The default run gives each of desktop, phone, work, memory, history and empty 15 seconds. Each scenario starts a disposable loopback server with a fixture model. The tester can submit forms and delete records. The runner accepts no live target URL. It saves scenario metadata, a binary trace and a summary in ignored test-results directories. Replay starts a fresh fixture and can diverge when timing or available actions change. Use the original trace to inspect such failures.
+
+The 27 Tonk properties cover navigation, filters, drawer focus boundaries, task controls, settings, theme state, layout and more. Bombadil also checks browser errors. The runner fails on a violation or insufficient interaction. Time-bounded random exploration samples paths and does not establish exhaustive coverage.
+
+The cloud container lacks a working Chromium sandbox helper. Only in an isolated environment with this trusted fixture, append `--no-sandbox` after the npm argument separator. The default keeps Chromium sandboxing enabled.
+
+## Historical validation before the Unkernel and Chrome update
 
 `TONK_TEST_UNKERNEL=1 npm test`: **39 tests passed, 0 failed, 0 skipped**.
 
@@ -23,7 +57,7 @@ After the local preview routing adjustment, `node --test test/server.test.mjs` w
 
 `node scripts/wasm-smoke.mjs` independently exercises a real Debian/Bash guest, host bridge, mounted memory/history, and Git workspace revisions.
 
-## Browser observations
+### Earlier browser observations
 
 The actual application was opened in the supported preview browser. After the Mobbin-informed redesign, desktop and narrow mobile layouts were inspected against the original UI. The live app without credentials correctly presents model setup.
 

@@ -15,10 +15,14 @@
     "dev": "node --watch src/server.mjs",
     "test": "node --test test/*.test.mjs",
     "test:browser": "node scripts/browser-smoke.mjs",
-    "test:wasm": "node scripts/wasm-smoke.mjs"
+    "test:wasm": "node scripts/wasm-smoke.mjs",
+    "test:bombadil": "node scripts/bombadil.mjs"
   },
-  "optionalDependencies": {
+  "dependencies": {
     "playwright": "1.65.2",
     "unkernel": "0.3.0-261207-8a09fc1"
+  },
+  "devDependencies": {
+    "@antithesishq/bombadil": "0.8.1"
   }
 }

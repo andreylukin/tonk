@@ -196,14 +196,40 @@ function setView(view) {
   if(closingSidebar){$('page-label').tabIndex=-1;$('page-label').focus({preventScroll:true});}
   if (view === 'history' && !snapshotLoaded) loadHistory();
 }
+function renderBrowserSetup() {
+  const status = ['localhost','127.0.0.1','[::1]'].includes(location.hostname) && location.protocol === 'http:'
+    ? state.capabilities.browserSetup : 'remote';
+  const notes = {
+    missing: 'Install Chromium on the tonk host, then restart tonk.',
+    headless: 'Sign-in needs a desktop. Run tonk in your desktop session with the same data directory.',
+    remote: 'For account setup, open tonk directly on the computer running it via localhost.',
+    busy: 'Finish active browser tasks before signing in.',
+    open: 'Use the separate window to sign in. Then lock your password manager and close all setup windows.',
+    failed: 'Chrome could not start or closed unexpectedly. Check your desktop and browser installation.',
+    ready: 'Opens a separate Chrome profile. Your everyday browser stays private.'
+  };
+  $('browser-setup').disabled = !['ready','failed'].includes(status);
+  $('browser-setup-status').textContent = notes[status] || 'Checking browser…';
+}
+$('browser-setup').addEventListener('click', async () => {
+  $('browser-setup').disabled = true;
+  try {
+    await api('/api/browser/setup', {method:'POST', headers:{'X-Tonk-Setup':'open'}, body:{}});
+  } catch (error) { toast(error.message, true); }
+  await refresh();
+  renderBrowserSetup();
+});
 function render() {
+  renderBrowserSetup();
   updateReplyContext();
   renderNavigation(); renderMessages(); renderTasks(); renderMemories(); renderEvents();
   const configured = state.capabilities.configured ?? state.settings.hasApiKey;
-  setHidden($('model-notice'), Boolean(configured));
-  $('model-label').textContent = configured ? state.settings.model || 'Model connected' : 'Choose a model';
-  $('model-label').title = configured ? `${state.settings.model || 'Model'} · Open settings` : 'Connect a model';
-  $('workspace-model-status').textContent = configured ? state.settings.model || 'Model connected' : 'Connect a model';
+  setHidden($('connect-model'), Boolean(configured));
+  setHidden($('chat-starters'), !configured || !$('chat-column').classList.contains('is-empty'));
+  setHidden($('send-button'), !configured);
+  setHidden($('model-label'), !configured);
+  $('model-label').textContent = state.settings.model || 'Model settings';
+  $('model-label').title = 'Model settings';
   const running = state.tasks.filter(t => t.status === 'running').length;
   const queued = state.tasks.filter(t=>t.status==='queued'&&(!t.scheduledAt||new Date(t.scheduledAt)<=new Date())).length;
   const scheduled = state.tasks.filter(t=>t.status==='queued'&&t.scheduledAt&&new Date(t.scheduledAt)>new Date()).length;
@@ -265,7 +291,7 @@ function renderNavigation() {
 function empty(iconName, title, description) { const box = el('div','collection-empty'); box.append(icon(iconName),el('h3','',title),el('p','',description)); return box; }
 function welcome() {
   const box = el('div','welcome'); const mascot = el('div','welcome-mascot'); const image = el('img'); image.src='/tank.svg'; image.alt=''; mascot.append(image);
-  box.append(mascot,el('h1','','What can I take off your plate?'),el('p','welcome-description','A thought, a task, a thing you’ve been putting off. Start here.'));
+  box.append(mascot,el('h1','','How can I help?'));
   return box;
 }
 function renderStarters() {
@@ -366,7 +392,6 @@ function renderMessages() {
   const list = $('chat-messages');
   if(renderedMessageConversation!==activeConversation){list.replaceChildren();messageRecords.clear();welcomeMessage=null;workingMessage=null;renderedMessageConversation=activeConversation;}
   $('chat-column').classList.toggle('is-empty',!messages.length);
-  setHidden($('chat-starters'),Boolean(messages.length));
   if(messages.length){welcomeMessage?.remove();welcomeMessage=null;}
   else if(!welcomeMessage){welcomeMessage=welcome();list.prepend(welcomeMessage);}
   const retained=new Set(), ordered=[];
@@ -408,12 +433,88 @@ function verificationBadge(task) {
   badge.title = task.verification === 'check_passed' ? 'A recorded check passed. This is evidence for what was checked, not a proof of every claim.' : 'Review the recorded evidence before relying on this outcome.';
   return badge;
 }
+let endView;
+function viewBrowser(id) {
+  endView?.();
+  const dialog = $('chrome-dialog'), image = $('chrome-frame'), status = $('chrome-status');
+  const toggle = $('chrome-control'), origin = $('chrome-origin');
+  const endpoint = '/api/tasks/' + encodeURIComponent(id) + '/view';
+  const controller = new AbortController();
+  const {signal} = controller;
+  let timer, controlling = false, revision, queue = Promise.resolve();
+  function mode(enabled) {
+    controlling = enabled;
+    toggle.textContent = enabled ? 'Stop controlling' : 'Take control';
+    image.tabIndex = enabled ? 0 : -1;
+    image.classList.toggle('interactive',enabled);
+    status.textContent = enabled ? 'Click the page to type or scroll. Close this view and reply to resume the task.' :
+      toggle.hidden ? 'View only. You can take control when tonk asks a question.' : 'Tonk is waiting for your reply.';
+    if (enabled) image.focus();
+  }
+  async function refreshFrame() {
+    if (signal.aborted) return;
+    try {
+      const frame = await api(endpoint,{method:'POST',body:{action:'frame'},signal});
+      if (signal.aborted) return;
+      if (!frame.interactive || revision !== frame.revision) controlling = false;
+      revision = frame.revision;
+      image.src = 'data:image/png;base64,' + frame.image;
+      origin.textContent = frame.origin;
+      toggle.hidden = !frame.interactive;
+      if (!controlling) mode(false);
+    } catch (error) {
+      if (signal.aborted) return;
+      toggle.hidden = true;
+      mode(false);
+      status.textContent = error.message;
+      image.removeAttribute('src');
+      if (!state.tasks.some(task => task.id === id && task.browser?.active)) return;
+    }
+    timer = setTimeout(refreshFrame, controlling ? 350 : 1000);
+  }
+  function send(input) {
+    if (!controlling) return;
+    const body = {...input, revision};
+    queue = queue.then(async () => {
+      if (!signal.aborted && controlling && revision === body.revision)
+        await api(endpoint,{method:'POST',body,signal});
+    }).catch(error => {
+      if (!signal.aborted) { mode(false); status.textContent = error.message; }
+    });
+  }
+  toggle.hidden = true;
+  origin.textContent = 'Loading Chrome…';
+  status.textContent = '';
+  toggle.addEventListener('click',()=>mode(!controlling),{signal});
+  image.addEventListener('click',e=>{
+    const rect=image.getBoundingClientRect();
+    send({action:'click',x:(e.clientX-rect.left)/rect.width,y:(e.clientY-rect.top)/rect.height});
+  },{signal});
+  image.addEventListener('wheel',e=>{
+    if(controlling) { e.preventDefault(); send({action:'scroll',dy:e.deltaY}); }
+  },{signal,passive:false});
+  image.addEventListener('keydown',e=>{
+    if(!controlling || e.ctrlKey || e.altKey || e.metaKey || e.key==='Escape' || e.key==='Shift') return;
+    e.preventDefault();
+    e.stopPropagation();
+    send({action:'key',key:e.key});
+  },{signal});
+  endView = () => {
+    controller.abort();
+    clearTimeout(timer);
+    image.removeAttribute('src');
+    endView = null;
+  };
+  dialog.addEventListener('close',endView,{signal,once:true});
+  dialog.showModal();
+  refreshFrame();
+}
+
 function browserControls(task, {detail=false} = {}) {
   if(!task.browser?.active || ['completed','cancelled','failed'].includes(task.status))return null;
-  if(task.browser.mode!=='window' || !task.browser.controls) {
-    return detail ? el('p','browser-note','Browser is running without a visible window.') : null;
-  }
   const controls=el('div','browser-controls');
+  controls.append(button('View Chrome','browser-control',()=>viewBrowser(task.id),'browser'));
+  if(task.browser.mode!=='window' || !task.browser.controls)return controls;
   controls.setAttribute('role','group');
   controls.setAttribute('aria-label','Browser window controls');
   controls.dataset.browserTask=task.id;
@@ -523,7 +624,7 @@ function renderTasks() {
 async function taskAction(id,action) { const task=state.tasks.find(t=>t.id===id);if(action==='resume'&&task?.status==='interrupted'&&!confirm('This task was interrupted. Review its commands for actions that may already have happened before resuming. Resume this task?'))return;try { await api(`/api/tasks/${encodeURIComponent(id)}/${action}`,{method:'POST',body:{}});toast(action==='cancel'?'Task cancelled.':'Task resumed.');await refresh();if($('task-dialog').open)openTask(id); } catch(err){toast(err.message,true);} }
 function renderMemories() {
   const query=$('memory-search').value.toLowerCase().trim();const memories=state.memories.filter(m=>`${m.title} ${m.content} ${(m.tags||[]).join(' ')}`.toLowerCase().includes(query));const list=$('memory-list');list.replaceChildren();
-  if(!memories.length){list.append(empty('memory',query?'No matching memories.':'The start of a long memory.',query?'Try a different word or phrase.':'Tell tonk about your preferences, your projects, or how you like things done. You can add a memory here, too.'));return;}
+  if(!memories.length){list.append(empty('memory',query?'No matching memories.':'No memories yet.',query?'Try a different word or phrase.':'Add a preference here or ask tonk to remember it in chat.'));return;}
   for(const memory of memories){
     const card=el('article','memory-card');const head=el('div','memory-card-head');const actions=el('div','memory-actions');
     const edit=button('','icon-button',()=>openMemory(memory),'edit');edit.setAttribute('aria-label',`Edit ${memory.title}`);
@@ -561,7 +662,7 @@ async function openTask(id, {quiet=false} = {}) {
     const focused=captureReplyFocus(), scroll=dialog.scrollTop;
     const task=data.task||data;$('task-dialog-title').textContent=task.title||'Task details';const body=$('task-detail-content');body.replaceChildren(taskStatus(task),el('p','task-detail-prompt',task.prompt||''));const verification=verificationBadge(task);if(verification)body.append(verification);
     if(task.question&&task.status==='waiting')body.append(taskCard(task));
-    if(!(task.question&&task.status==='waiting') || task.browser?.mode==='headless'){const browser=browserControls(task,{detail:true});if(browser)body.append(browser);}
+    if(!(task.question&&task.status==='waiting')){const browser=browserControls(task,{detail:true});if(browser)body.append(browser);}
     if(task.result||task.error){const section=el('section','task-detail-section');section.append(el('h3','',task.error?'What needs attention':'Outcome'),renderText(task.result||task.error));section.querySelector('.message-body').style.marginLeft='0';body.append(section);}
     if(data.files?.length){const section=el('section','task-detail-section');section.append(el('h3','','Files from this task'));const files=el('div','artifact-list');for(const file of data.files){const link=el('a','artifact-link');link.href=`/api/tasks/${encodeURIComponent(id)}/files?path=${encodeURIComponent(file.path)}`;link.download=file.path.split('/').at(-1);link.append(icon('file'),el('span','',file.path));if(Number.isFinite(file.size))link.append(el('small','',file.size<1024?`${file.size} B`:`${(file.size/1024).toFixed(1)} KB`));files.append(link);}section.append(files);body.append(section);}
     if(task.status==='interrupted')body.append(el('p','interrupted-note','The service stopped while this task was active. Check the command history for actions that may already have happened before resuming.'));
@@ -574,15 +675,24 @@ async function openTask(id, {quiet=false} = {}) {
 }
 function openMemory(memory={}) {$('memory-dialog-title').textContent=memory.id?'Edit memory':'Add a memory';$('memory-id').value=memory.id||'';$('memory-title').value=memory.title||'';$('memory-content').value=memory.content||'';$('memory-tags').value=(memory.tags||[]).join(', ');$('memory-error').textContent='';$('memory-dialog').showModal();}
 async function deleteMemory(memory){if(!confirm(`Remove “${memory.title}” from current memory? Its Git history remains.`))return;try{await api(`/api/memories/${encodeURIComponent(memory.id)}`,{method:'DELETE'});toast('Memory removed.');snapshotLoaded=false;await refresh();}catch(err){toast(err.message,true);}}
-function openSettings(){const s=state.settings;$('provider-input').value=s.provider||'openai';$('model-input').value=s.model||'';$('base-url-input').value=s.baseUrl||'';$('api-key-input').value='';$('api-key-input').placeholder=s.hasApiKey?'Saved — leave blank to keep':'Paste your API key';$('key-status').textContent=s.hasApiKey?'Already connected':'';$('backend-input').value=s.backend||'native';$('workers-input').value=s.maxWorkers||3;$('settings-error').textContent='';updateBackendNote();const cap=$('capability-list');cap.replaceChildren();for(const [name,key] of [['Git history','git'],['Unkernel','unkernel'],['Browser','browser']]){const available=Boolean(state.capabilities[key]);const badge=el('span',`capability-badge${available?'':' unavailable'}`);badge.append(icon(available?'check':'close'),document.createTextNode(`${name} ${available?'available':'not installed'}`));cap.append(badge);} $('settings-dialog').showModal();}
-function updateBackendNote(){$('backend-note').textContent=$('backend-input').value==='unkernel'?'Unkernel runs Linux in WebAssembly. Install the optional backend before selecting it. Connected services still run through the host.':'Local Bash runs commands with your user’s access. Use a dedicated workspace for your agent.';}
+function openSettings(){const s=state.settings;$('provider-input').value=s.provider||'openai';$('model-input').value=s.model||'';$('base-url-input').value=s.baseUrl||'';$('api-key-input').value='';$('api-key-input').placeholder=s.hasApiKey?'Saved — leave blank to keep':'Paste your API key';$('key-status').textContent=s.hasApiKey?'Already connected':'';$('workers-input').value=s.maxWorkers||3;$('settings-error').textContent='';const cap=$('capability-list');cap.replaceChildren();for(const [name,key] of [['Git history','git'],['Unkernel','unkernel'],['MCPFS','mcpfs'],['Browser','browser']]){const available=Boolean(state.capabilities[key]);const badge=el('span',`capability-badge${available?'':' unavailable'}`);badge.append(icon(available?'check':'close'),document.createTextNode(`${name} ${available?'available':'not installed'}`));cap.append(badge);} $('settings-dialog').showModal();}
 function resizeComposer(){const input=$('message-input');input.style.height='auto';input.style.height=`${Math.min(input.scrollHeight,220)}px`;}
 let creatingConversation=false;
 async function newConversation(){
   if(creatingConversation)return;
   creatingConversation=true;
   const generation=conversationGeneration;
-  try{const result=await api('/api/conversations',{method:'POST',body:{}});const id=result.id||result.conversation?.id;if(!id)throw new Error('Could not create the conversation.');if(generation===conversationGeneration){await activateConversation(id);$('message-input').focus();}else await refresh();}
+  try {
+    const result = await api('/api/conversations',{method:'POST',body:{}});
+    const created = result.conversation || result;
+    if (!created.id) throw new Error('Could not create the conversation.');
+    if (generation === conversationGeneration) {
+      // Activation renders immediately. SSE may have delivered the row already.
+      if (!state.conversations.some(c => c.id === created.id)) state.conversations.push(created);
+      await activateConversation(created.id);
+      $('message-input').focus();
+    } else await refresh();
+  }
   catch(err){toast(err.message,true);}
   finally{creatingConversation=false;}
 }
@@ -651,9 +761,8 @@ $('view-all-work').addEventListener('click',()=>{setActivity(false,false);setTas
 $('needs-you-button').addEventListener('click',()=>{setTaskFilter('waiting');setView('tasks');});
 $('open-settings').addEventListener('click',openSettings);$('connect-model').addEventListener('click',openSettings);
 $('model-label').addEventListener('click',openSettings);
-$('backend-input').addEventListener('change',updateBackendNote);
 $('provider-input').addEventListener('change',()=>{const provider=$('provider-input').value;$('base-url-input').value=provider==='anthropic'?'https://api.anthropic.com':provider==='openai'?'https://api.openai.com/v1':'';});
-$('settings-form').addEventListener('submit',async(e)=>{e.preventDefault();$('settings-error').textContent='';$('save-settings').disabled=true;try{await api('/api/settings',{method:'PUT',body:{provider:$('provider-input').value,model:$('model-input').value.trim(),apiKey:$('api-key-input').value.trim(),baseUrl:$('base-url-input').value.trim(),backend:$('backend-input').value,maxWorkers:Number($('workers-input').value)}});$('api-key-input').value='';$('settings-dialog').close();toast('Settings saved. Ready to roll.');await refresh();}catch(err){$('settings-error').textContent=err.message;}finally{$('save-settings').disabled=false;}});
+$('settings-form').addEventListener('submit',async(e)=>{e.preventDefault();$('settings-error').textContent='';$('save-settings').disabled=true;try{await api('/api/settings',{method:'PUT',body:{provider:$('provider-input').value,model:$('model-input').value.trim(),apiKey:$('api-key-input').value.trim(),baseUrl:$('base-url-input').value.trim(),maxWorkers:Number($('workers-input').value)}});$('api-key-input').value='';$('settings-dialog').close();toast('Settings saved.');await refresh();}catch(err){$('settings-error').textContent=err.message;}finally{$('save-settings').disabled=false;}});
 $('schedule-button').addEventListener('click',()=>{const field=$('schedule-field');setHidden(field,!field.classList.contains('hidden'));saveDraft();if(!field.classList.contains('hidden'))$('schedule-input').focus();});
 $('schedule-input').addEventListener('input',saveDraft);
 $('clear-schedule').addEventListener('click',()=>{$('schedule-input').value='';setHidden($('schedule-field'),true);saveDraft();});
@@ -681,6 +790,16 @@ mobileNavigation.addEventListener('change',()=>{if(!mobileNavigation.matches)$('
 activityOverlay.addEventListener('change',()=>{render();});
 window.addEventListener('hashchange',()=>{const next=location.hash.slice(1);if(['chat','tasks','memory','history'].includes(next)&&next!==activeView)setView(next);});
 $('new-chat-shortcut').textContent=/Mac|iPhone|iPad/.test(navigator.platform)?'⌘ K':'Ctrl K';
+// Keep the latest answer in view when the keyboard or a narrower layout
+// changes the viewport, without moving readers who scrolled up.
+const chatScroll = $('chat-scroll');
+let followingLatest = true;
+chatScroll.addEventListener('scroll', () => {
+  followingLatest = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 8;
+});
+new ResizeObserver(() => {
+  if (followingLatest) chatScroll.scrollTo({top: chatScroll.scrollHeight, behavior: 'instant'});
+}).observe(chatScroll);
 renderStarters();
 setView(activeView);
 refresh();

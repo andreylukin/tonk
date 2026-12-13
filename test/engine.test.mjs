@@ -31,7 +31,7 @@ async function fixture(t, handler) {
   return { dataDir, engine: open(handler), open };
 }
 
-function waitFor(engine, predicate, label, timeout = 8000) {
+function waitFor(engine, predicate, label, timeout = 60000) {
   return new Promise((resolve, reject) => {
     const finish = (error, result) => {
       clearTimeout(timer);

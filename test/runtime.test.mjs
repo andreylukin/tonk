@@ -13,7 +13,7 @@ async function fixture(t) {
   return { dir, runtime };
 }
 
-test('native Bash captures both streams and preserves nonzero exit status', async t => {
+test('Unkernel Bash captures both streams and preserves nonzero exit status', async t => {
   const { runtime } = await fixture(t);
   const r = await runtime.execute({ taskId:'streams', command:'printf hello; printf problem >&2; exit 7' });
   assert.equal(r.exitCode,7); assert.equal(r.stdout,'hello'); assert.equal(r.stderr,'problem');
@@ -53,7 +53,7 @@ test('same workspace is serialized while separate workspaces proceed independent
   assert.equal(await readFile(path.join(cwd,'order'),'utf8'),'firstsecond');
 });
 
-test('deadline and cancellation stop process groups and return bounded output', async t => {
+test('deadline and cancellation stop guests and return bounded output', async t => {
   const { runtime } = await fixture(t);
   const timeout = await runtime.execute({taskId:'timeout',command:'sleep 30 & wait',timeoutMs:80});
   assert.equal(timeout.exitCode,124); assert.equal(timeout.timedOut,true);
@@ -88,4 +88,53 @@ test('real Unkernel guest runs Bash, host commands and durable files, and recove
   assert.equal(stopped.timedOut,true);
   const restored = await runtime.execute({...options,command:'cat proof.txt'});
   assert.equal(restored.stdout,'durable'); assert.equal(restored.exitCode,0);
+});
+
+test('native execution cannot be selected, even explicitly', async t => {
+  const { runtime } = await fixture(t);
+  await assert.rejects(runtime.execute({ taskId: 'blocked', backend: 'native', command: 'true' }), /Unknown backend/);
+});
+
+test('OpenAI MCPFS mounts read-only tools and resources inside the task guest', async t => {
+  const { runtime } = await fixture(t);
+  if (!runtime.mcpfs) return t.skip('Build scripts/build-mcpfs.sh to exercise guest FUSE');
+  const calls = [];
+  runtime.hostCommand = async ({taskId, args}) => {
+    calls.push({taskId, args});
+    return {taskId, args};
+  };
+  const result = await runtime.execute({ taskId: 'mounted', command: `
+    set -e
+    grep ' /mcp fuse ro,' /proc/mounts
+    cat /mcp/resources/tonk/task/current.json
+    tonk memory search 'a "quoted" value' '$(false)'
+    /mcp/tools/verify '{"args":["test -f file"]}'
+    ! touch /mcp/extra
+  ` });
+  assert.equal(result.backend, 'unkernel');
+  assert.equal(result.exitCode, 0, result.output);
+  assert.match(result.stdout, /"taskId":"mounted"/);
+  assert.deepEqual(calls, [
+    {taskId:'mounted', args:['task']},
+    {taskId:'mounted', args:['memory','search','a "quoted" value','$(false)']},
+    {taskId:'mounted', args:['verify','test -f file']}
+  ]);
+});
+
+test('a guest checkpoint restores private files and reconnects the host bridge after restart', async t => {
+  const { dir, runtime } = await fixture(t);
+  const taskId = 'paused';
+  runtime.hostCommand = async () => 'before';
+  const first = await runtime.execute({taskId, command:'printf private >/tmp/proof; tonk help'});
+  assert.equal(first.exitCode,0,first.output);
+  assert.match(first.stdout,/before/);
+  await runtime.checkpoint(taskId);
+  await runtime.close();
+  const next = new Runtime({dataDir:dir,hostCommand:async () => 'after'});
+  try {
+    const resumed = await next.execute({taskId,command:'cat /tmp/proof && tonk help'});
+    assert.equal(resumed.exitCode,0,resumed.output);
+    assert.match(resumed.stdout,/privateafter/);
+    await assert.rejects(readFile(next.checkpointFile(taskId)), {code:'ENOENT'});
+  } finally { await next.close(); }
 });

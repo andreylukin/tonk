@@ -1,11 +1,14 @@
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { createRequire } from 'node:module';
-import { mkdir, readFile, readdir, lstat, readlink, writeFile, rename, rm, realpath } from 'node:fs/promises';
-import { mkdirSync } from 'node:fs';
+import { mkdir, readFile, readdir, lstat, readlink, writeFile, rename, rm } from 'node:fs/promises';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { mountMcp, serveMcp } from './mcpfs.mjs';
 import path from 'node:path';
 
+const defaultDriver = fileURLToPath(new URL('../.tonk-tools/mcpfs-fusefs', import.meta.url));
 const require = createRequire(import.meta.url);
 const OUTPUT_LIMIT = 256 * 1024;
 const FILE_LIMIT = 16 * 1024 * 1024;
@@ -35,14 +38,15 @@ function collector() {
   };
 }
 
-/** A local executor with an optional real Linux-in-WASM backend. Native execution is not a sandbox. */
+/** One Linux guest per task and workspace, released at task boundaries. */
 export class Runtime {
-  constructor({ dataDir, onCommand, hostCommand } = {}) {
+  constructor({ dataDir, onCommand, hostCommand, mcpfs = process.env.TONK_MCPFS_PATH ?? (existsSync(defaultDriver) ? defaultDriver : null) } = {}) {
     if (!dataDir) throw new Error('Runtime requires dataDir');
     this.dataDir = path.resolve(dataDir);
     this.gitDir = path.join(this.dataDir, 'snapshots.git');
     this.onCommand = onCommand;
     this.hostCommand = hostCommand;
+    this.mcpfs = mcpfs;
     this.locks = new Map(); this.vms = new Map(); this.controllers = new Set();
     this.git = hasGit(); this.closed = false;
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
@@ -52,17 +56,18 @@ export class Runtime {
     }
   }
 
-  capabilities() { return { git: this.git, unkernel: installed('unkernel'), browser: installed('playwright') || installed('playwright-core') }; }
+  capabilities() { return { mcpfs: Boolean(this.mcpfs), git: this.git, unkernel: installed('unkernel'), browser: installed('playwright') || installed('playwright-core') }; }
 
   /** Serialize commands touching the same canonical workspace; independent task workspaces run concurrently. */
-  async execute({ taskId, command, cwd, backend = 'native', signal, timeoutMs = 120000, env = {} }) {
+  async execute({ taskId, command, cwd, backend = 'unkernel', signal, timeoutMs = 120000, env = {} }) {
     if (this.closed) throw new Error('Runtime is closed');
     if (!taskId || !/^[A-Za-z0-9_-]{1,200}$/.test(taskId)) throw new Error('Invalid task id');
     if (typeof command !== 'string' || !command.trim()) throw new Error('Command is required');
-    if (!['native', 'unkernel'].includes(backend)) throw new Error(`Unknown backend: ${backend}`);
+    if (backend !== 'unkernel') throw new Error(`Unknown backend: ${backend}`);
     cwd = path.resolve(cwd || path.join(this.dataDir, 'workspaces', taskId));
-    await mkdir(cwd, { recursive: true, mode: 0o700 });
-    cwd = await realpath(cwd);
+    // Register the canonical lock before yielding so callers retain submission order.
+    mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    cwd = realpathSync(cwd);
     const previous = this.locks.get(cwd) || Promise.resolve();
     const run = previous.catch(() => {}).then(() => this._execute({ taskId, command, cwd, backend, signal, timeoutMs, env }));
     this.locks.set(cwd, run);
@@ -89,7 +94,7 @@ export class Runtime {
     try {
       value = controller.signal.aborted
         ? { exitCode: 130, stdout: '', stderr: 'Command cancelled before execution.', output: 'Command cancelled before execution.', truncated: false }
-        : await (backend === 'native' ? this._native({ taskId, command, cwd, env, signal: controller.signal }) : this._unkernel({ taskId, command, cwd, env, signal: controller.signal }));
+        : await this._unkernel({ taskId, command, cwd, env, signal: controller.signal });
     } catch (e) {
       const error = controller.signal.aborted ? String(controller.signal.reason?.message || 'Command cancelled') : e.message;
       value = { exitCode: controller.signal.aborted ? 130 : 127, stdout: '', stderr: error, output: error, truncated: false };
@@ -103,60 +108,47 @@ export class Runtime {
       catch (e) { snapshotErrors.push(`diff: ${e.message}`); }
     }
     const result = { ...value, exitCode: timedOut ? 124 : value.exitCode, timedOut, cancelled: !timedOut && controller.signal.aborted, startedAt, finishedAt: now(), cwd, backend, beforeRef, afterRef, changedPaths, snapshotErrors };
-    if (timedOut) result.output += '\n[Command timed out; its process group was stopped.]';
-    else if (result.cancelled) result.output += '\n[Command cancelled; its process group was stopped.]';
+    if (timedOut) result.output += '\n[Command timed out; its guest was stopped.]';
+    else if (result.cancelled) result.output += '\n[Command cancelled; its guest was stopped.]';
     await this.onCommand?.({ taskId, command, ...result });
     return result;
-  }
-
-  async _native({ taskId, command, cwd, env, signal }) {
-    // Only cwd is snapshotted. Per-task HOME and temporary files are deliberately outside Git history.
-    const home = path.join(this.dataDir, 'homes', taskId), temp = path.join(this.dataDir, 'tmp', taskId);
-    await mkdir(home, { recursive: true, mode: 0o700 }); await mkdir(temp, { recursive: true, mode: 0o700 });
-    const supplied = Object.fromEntries(Object.entries(env).filter(([k, v]) => v != null && !/^(?:OPENAI|ANTHROPIC|AZURE_OPENAI|GEMINI)_API_KEY$/.test(k)).map(([k,v]) => [k, String(v)]));
-    const childEnv = { ...cleanEnv(), HOME: home, TMPDIR: temp, ...supplied, TONK_TASK_ID: taskId };
-    return await new Promise(resolve => {
-      const out = collector(); let done = false, killTimer;
-      const child = spawn('bash', ['--noprofile', '--norc', '-c', command], { cwd, env: childEnv, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
-      const kill = sig => {
-        try { process.platform === 'win32' ? child.kill(sig) : process.kill(-child.pid, sig); } catch {}
-      };
-      const abort = () => { kill('SIGTERM'); killTimer = setTimeout(() => kill('SIGKILL'), 500); };
-      const finish = code => {
-        if (done) return; done = true; clearTimeout(killTimer); signal.removeEventListener('abort', abort);
-        // Do not leave daemonized shell children holding pipes or consuming capacity.
-        kill('SIGKILL'); resolve({ exitCode: Number.isInteger(code) ? code : signal.aborted ? 130 : 1, ...out.result() });
-      };
-      child.stdout.on('data', data => out.push('stdout', data)); child.stderr.on('data', data => out.push('stderr', data));
-      child.on('error', error => { out.push('stderr', error.message); finish(127); });
-      child.on('close', finish);
-      // 'exit' can precede 'close' indefinitely if a background child inherited stdout.
-      child.on('exit', () => { kill('SIGKILL'); });
-      signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
-    });
   }
 
   async _kernel({ taskId, cwd, env, signal }) {
     const key = `${taskId}:${cwd}`;
     if (this.vms.has(key)) return this.vms.get(key);
-    if (!installed('unkernel')) throw new Error('Unkernel is not installed. Run npm install, or select Native in Settings.');
+    if (!installed('unkernel')) throw new Error('Unkernel is not installed. Run npm ci.');
     const promise = (async () => {
-      const { createKernel, fetchDistro, nodeFs } = await import('unkernel');
+      const { createKernel, fetchDistro, nodeFs, decodeSnapshot } = await import('unkernel');
       const distro = await fetchDistro('debian', { signal });
-      const vm = await createKernel({ worker: true, distro, signal, net: { kind: 'net', backend: { kind: 'direct' } }, mounts: { '/workspace': nodeFs(cwd) }, commands: {
-        tonk: async c => {
-          if (!this.hostCommand) throw new Error('Tonk host command bridge is unavailable');
-          // stdin is deliberately passed as a stream: commands which do not consume it must not wait for EOF.
-          const result = await this.hostCommand({ taskId, args: c.args, stdin: c.stdin, signal: c.signal, cwd: c.cwd });
-          return typeof result === 'string' ? result : `${JSON.stringify(result ?? {})}\n`;
-        }
-      } });
+      const useMcp = this.mcpfs && this.hostCommand;
+      const invoke = async (c, args) => {
+        if (!this.hostCommand) throw new Error('Tonk host command bridge is unavailable');
+        const result = await this.hostCommand({ taskId, args, signal: c.signal,
+          cwd: useMcp ? '/workspace' : c.cwd, stdin: useMcp ? undefined : c.stdin });
+        return typeof result === 'string' ? result : JSON.stringify(result ?? {}) + '\n';
+      };
+      const commands = useMcp ? {
+        'tonk-args': c => JSON.stringify({ args: c.args }),
+        'tonk-mcp': c => serveMcp(c, args => invoke(c, args), c.args[0] === 'chrome')
+      } : { tonk: c => invoke(c, c.args) };
+      // Restore requires precisely the same paths and read-only flags.
+      const mounts = { '/workspace': nodeFs(cwd) };
+      if (env.TONK_MEMORY_DIR) mounts['/agent/memory'] = { fs: nodeFs(env.TONK_MEMORY_DIR), readOnly: true };
+      if (env.TONK_HISTORY_DIR) mounts['/agent/history'] = { fs: nodeFs(env.TONK_HISTORY_DIR), readOnly: true };
+      if (useMcp) mounts['/opt/tonk'] = { fs: { 'mcpfs-fusefs': await readFile(this.mcpfs) }, readOnly: true };
+      const file = this.checkpointFile(taskId);
+      const restore = existsSync(file) ? decodeSnapshot(await readFile(file)) : undefined;
+      const vm = await createKernel({
+        worker: true, distro, signal, commands, mounts, restore,
+        net: { kind: 'net', backend: { kind: 'direct' } }
+      });
       vm.onOutput(() => {});
       try {
-        if (env.TONK_MEMORY_DIR) await vm.mount('/agent/memory', nodeFs(env.TONK_MEMORY_DIR), { readOnly: true });
-        if (env.TONK_HISTORY_DIR) await vm.mount('/agent/history', nodeFs(env.TONK_HISTORY_DIR), { readOnly: true });
         const check = await vm.exec('sh', ['-c', 'command -v bash'], { user: 'root' });
         if (check.exitCode !== 0) throw new Error('The Unkernel Debian image does not contain Bash. Check the installed Unkernel release.');
+        if (useMcp) await mountMcp(vm);
+        if (restore) await rm(file);
         vm.exited.then(() => { if (this.vms.get(key) === promise) this.vms.delete(key); }).catch(() => {});
         return vm;
       } catch (e) { vm.stop(); throw e; }
@@ -249,6 +241,39 @@ export class Runtime {
     this._git(['update-ref', ref, commit, ...(parent ? [parent] : [])]);
     if (skipped.length) throw new Error(`Partial snapshot ${commit}: files over 16 MiB excluded (${skipped.slice(0,5).join(', ')})`);
     return commit;
+  }
+
+  checkpointFile(taskId) {
+    if (!/^[A-Za-z0-9_-]{1,200}$/.test(taskId)) throw new Error('Invalid task id');
+    return path.join(this.dataDir, 'guests', taskId + '.snap');
+  }
+
+  async checkpoint(taskId) {
+    const file = this.checkpointFile(taskId);
+    const { encodeSnapshot } = await import('unkernel');
+    for (const [key, pending] of this.vms) {
+      if (!key.startsWith(taskId + ':')) continue;
+      const vm = await pending;
+      // The MCP stdio transport cannot survive a snapshot. Restart it on restore.
+      if (this.mcpfs && this.hostCommand) {
+        const unmount = await vm.exec('umount', ['/mcp'], { user: 'root' });
+        if (unmount.exitCode) throw new Error('Could not unmount MCPFS: ' + unmount.stderr);
+      }
+      await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      const temp = file + '.' + randomUUID();
+      try {
+        await vm.snapshot({ commit: async snapshot => {
+          await writeFile(temp, encodeSnapshot(snapshot), { mode: 0o600 });
+          await rename(temp, file);
+        } });
+        this.vms.delete(key);
+        await vm.exited;
+      } finally { await rm(temp, {force:true}); }
+    }
+  }
+
+  async discardCheckpoint(taskId) {
+    await rm(this.checkpointFile(taskId), { force: true });
   }
 
   async close() {

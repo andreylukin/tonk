@@ -1,8 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { join, dirname } from 'node:path';
+import { join } from 'node:path';
 import { mkdirSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { Store, id, now, atomicWrite } from './store.mjs';
 import { Runtime } from './runtime.mjs';
@@ -10,7 +9,6 @@ import { complete, compactContext, buildSystemPrompt } from './model.mjs';
 import { WebTools } from './web.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
-const project = dirname(dirname(fileURLToPath(import.meta.url)));
 const MAX_ACTIONS = 100;
 const text = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 
@@ -67,7 +65,7 @@ export class Engine extends EventEmitter {
     await this.web.controlWindow(taskId, action);
     return this.publicTask(this.store.get('tasks', taskId));
   }
-  capabilities() { return { ...this.runtime.capabilities(), browser: this.web.available(), configured: !!(this.store.settings().model && (this.store.settings().apiKey || this.store.settings().provider === 'compatible')) }; }
+  capabilities() { return { ...this.runtime.capabilities(), browser: this.web.available(), browserSetup: this.web.setupStatus?.() ?? 'missing', configured: !!(this.store.settings().model && (this.store.settings().apiKey || this.store.settings().provider === 'compatible')) }; }
   state(conversationId) {
     const conversations = this.store.list('conversations');
     conversationId ||= conversations.at(-1)?.id;
@@ -104,12 +102,12 @@ export class Engine extends EventEmitter {
         task = this.store.get('tasks', taskId);
         const root = this.store.get('tasks', task.rootId);
         if ((root.actionCount || 0) >= (root.actionBudget || MAX_ACTIONS)) {
-          this.pause(taskId, { type: 'budget', question: 'This goal has used its current action budget. Continue with another 100 actions?' }); return;
+          await this.pause(taskId, { type: 'budget', question: 'This goal has used its current action budget. Continue with another 100 actions?' }); return;
         }
         const settings = this.store.settings();
-        const historyPath = settings.backend === 'unkernel' ? `/agent/history/${taskId}.json` : join(this.store.transcriptDir, `${taskId}.json`);
+        const historyPath = `/agent/history/${taskId}.json`;
         const messages = compactContext(task.transcript, { maxChars: 60000, keepRecent: 12, historyPath });
-        const response = await this.model({ settings, messages, system: buildSystemPrompt({ task: this.publicTask(task), memoryDir: settings.backend === 'unkernel' ? '/agent/memory' : this.store.memoryDir, workspaceDir: settings.backend === 'unkernel' ? '/workspace' : cwd, historyPath }), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180000)]) });
+        const response = await this.model({ settings, messages, system: buildSystemPrompt({ task: this.publicTask(task), memoryDir: '/agent/memory', workspaceDir: '/workspace', historyPath }), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180000)]) });
         if (controller.signal.aborted || this.closed) break;
         task = this.store.get('tasks', taskId);
         const transcript = [...task.transcript, { role: 'assistant', content: response.text || '', ...(response.toolCalls?.length ? { toolCalls: response.toolCalls } : {}) }];
@@ -158,7 +156,7 @@ export class Engine extends EventEmitter {
         }
         this.store.saveTranscript(this.store.get('tasks', taskId));
         const wait = this.store.get('tasks', taskId).waitRequest;
-        if (wait) { this.pause(taskId, wait); if (wait.type === 'children') this.wakeParents(); return; }
+        if (wait) { await this.pause(taskId, wait); if (wait.type === 'children') this.wakeParents(); return; }
       }
     } catch (error) {
       if (this.closed || controller.signal.aborted) return;
@@ -166,7 +164,11 @@ export class Engine extends EventEmitter {
       this.changed('task.failed', taskId, { error: this.redact(error.message, token) }); this.wakeParents(taskId);
     } finally {
       const state = this.store.get('tasks', taskId)?.status;
-      await Promise.allSettled([this.runtime.releaseTask?.(taskId), state !== 'waiting' ? this.web.releaseTask?.(taskId) : undefined]);
+      await Promise.allSettled([
+        this.runtime.releaseTask?.(taskId),
+        state !== 'waiting' ? this.web.releaseTask?.(taskId) : undefined,
+        TERMINAL.has(state) ? this.runtime.discardCheckpoint?.(taskId) : undefined
+      ]);
     }
   }
   redact(value, token) { let result = String(value || ''); for (const secret of [token, this.store.settings().apiKey]) if (secret) result = result.split(secret).join('[redacted]'); return result; }
@@ -176,7 +178,7 @@ export class Engine extends EventEmitter {
     this.changed('command.started', taskId, { id: commandId, command: this.redact(command, token).slice(0, 500), verifier });
     let result;
     try {
-      result = await this.runtime.execute({ taskId, command, cwd, backend: settings.backend, signal: controller.signal, env: { PATH: `${join(project, 'bin')}:${process.env.PATH}`, TONK_CONTROL_URL: this.controlUrl, TONK_TASK_TOKEN: token, TONK_TASK_ID: taskId, TONK_MEMORY_DIR: this.store.memoryDir, TONK_HISTORY_DIR: this.store.transcriptDir } });
+      result = await this.runtime.execute({ taskId, command, cwd, backend: settings.backend, signal: controller.signal, env: { TONK_MEMORY_DIR: this.store.memoryDir, TONK_HISTORY_DIR: this.store.transcriptDir } });
     } catch (error) { result = { exitCode: 1, output: error.message, error: error.message }; }
     result.output = this.redact(result.output ?? `${result.stdout || ''}${result.stderr || ''}`, token);
     for (const key of ['stdout', 'stderr', 'error']) if (result[key]) result[key] = this.redact(result[key], token);
@@ -191,7 +193,17 @@ export class Engine extends EventEmitter {
     this.changed('command.finished', taskId, { id: commandId, exitCode: result.exitCode, beforeRef: result.beforeRef, afterRef: result.afterRef, ...history });
     return result;
   }
-  pause(taskId, request) {
+  async pause(taskId, request) {
+    // Save a quiescent guest before announcing the wait. The user can reply
+    // immediately, or stop the service as soon as the question is visible.
+    try { await this.runtime.checkpoint?.(taskId); }
+    catch (error) {
+      this.changed('guest.checkpoint_failed', taskId, { error: this.redact(error.message) });
+    }
+    if (this.closed || this.store.get('tasks', taskId)?.status !== 'running') {
+      await this.runtime.discardCheckpoint?.(taskId);
+      return;
+    }
     const task = this.store.patch('tasks', taskId, { status: 'waiting', waitReason: request.type, question: request.question || null, awaitedIds: request.ids || [], waitRequest: null });
     if (request.question) this.store.message(task.conversationId, 'assistant', request.question, taskId);
     this.changed('task.waiting', taskId, { reason: request.type, question: request.question });
@@ -228,6 +240,7 @@ export class Engine extends EventEmitter {
     if (TERMINAL.has(task.status)) return;
     this.store.patch('tasks', taskId, { status: 'cancelled', question: null, waitRequest: null });
     this.active.get(taskId)?.abort();
+    this.runtime.discardCheckpoint?.(taskId).catch(() => {});
     this.web.releaseTask?.(taskId).catch(() => {});
     for (const child of this.store.list('tasks', t => t.parentId === taskId && !TERMINAL.has(t.status))) this.cancel(child.id);
     this.changed('task.cancelled', taskId); this.wakeParents(taskId);
@@ -278,13 +291,16 @@ export class Engine extends EventEmitter {
         return output.subarray(0, 128 * 1024).toString('utf8');
       }
     }
-    if (area === 'web') return this.web.command(args.slice(1), request.signal);
-    if (area === 'browser') {
+    if (area === 'web' && !['read','search'].includes(operation)) throw new Error('Use tonk web read URL or tonk web search QUERY');
+    if (area === 'browser' || area === 'web') {
       const result = await this.web.browser(taskId, args.slice(1), request.signal);
-      if (result.image) this.store.patch('tasks', taskId, { pendingImage: result.image });
+      if (result.image) {
+        this.store.patch('tasks', taskId, { pendingImage: result.image });
+        return text({ url: result.url, browser: result.browser, screenshot: 'Captured' });
+      }
       return text(result);
     }
-    if (area === 'help' || !area) return 'tonk memory list|search QUERY|get ID [--at REV]|history [ID]|write --title TITLE --content CONTENT [--tags a,b] [--id ID]\ntonk delegate TASK\ntonk wait [CHILD_ID ...]\ntonk ask QUESTION\ntonk schedule ISO_TIME TASK\ntonk verify CHECK_COMMAND\ntonk task [ID]\ntonk history list [TASK_ID]|read COMMAND_ID|files REV|show REV PATH\ntonk web read URL|search QUERY\ntonk browser open URL|snapshot|click REF|type REF TEXT|press KEY|screenshot';
+    if (area === 'help' || !area) return 'tonk memory list|search QUERY|get ID [--at REV]|history [ID]|write --title TITLE --content CONTENT [--tags a,b] [--id ID]\ntonk delegate TASK\ntonk wait [CHILD_ID ...]\ntonk ask QUESTION\ntonk schedule ISO_TIME TASK\ntonk verify CHECK_COMMAND\ntonk task [ID]\ntonk history list [TASK_ID]|read COMMAND_ID|files REV|show REV PATH\ntonk web read URL|search QUERY\ntonk browser open URL|snapshot|find TEXT|text|click REF|fill REF TEXT|type REF TEXT|press KEY|scroll PIXELS|wait TEXT|act JSON|upload REF FILE|download REF FILE|screenshot|tabs|new [URL]|switch TAB|close';
     throw new Error('Unknown command. Run tonk help.');
   }
   async close() {

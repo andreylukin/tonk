@@ -9,11 +9,13 @@
 Requires **Node.js 24+**, **Git**, and **Bash**. Use Linux, macOS, or WSL on Windows.
 
 ```sh
-npm install
+npm ci
+# On Debian 13 x86-64, build the guest MCPFS driver once.
+bash scripts/build-mcpfs.sh
 npm start
 ```
 
-Open **http://localhost:3210**, then **Connect model** or **Your workspace**. Enter your provider, model ID, and API key. OpenAI, Anthropic, and OpenAI-compatible endpoints are supported. A local compatible endpoint can be keyless. Choose a model that supports tool calling; browser screenshots also require vision support.
+Open **http://localhost:3210**, then **Connect model** or **Settings**. Enter your provider, model ID, and API key. OpenAI, Anthropic, and OpenAI-compatible endpoints are supported. A local compatible endpoint can be keyless. Choose a model that supports tool calling; browser screenshots also require vision support.
 
 No model key is included. The production app has no simulated agent or canned answers. Tests inject deterministic model fixtures, explicitly in test code.
 
@@ -28,17 +30,67 @@ npm start
 
 On Linux, Playwright may also require system browser dependencies: `npx playwright install --with-deps chromium` installs them using your system package manager. Alternatively set `TONK_CHROMIUM_PATH` to an existing compatible Chromium executable.
 
-For a visible browser you can sign into manually:
+### Sign in once with a password manager
+
+1. Run tonk on your desktop and open **http://localhost:3210** in your usual browser. Choose **Settings → Browser accounts → Open sign-in window**. No model is required.
+2. In the separate Chrome window, install your usual password manager extension such as Bitwarden or 1Password, or use a passkey. Open the sites you want tonk to use and sign in. Check the site address before autofilling. Skip Chrome sync and decline any prompts to save passwords in Chrome.
+3. Lock the extension and close all setup windows. Tasks can now use the sessions the sites keep. To revoke access, reopen setup and sign out of the site or revoke the session in the site's account settings.
+
+**Every task in this workspace shares those accounts.** Use a dedicated account with limited permissions where possible. Pages visited during tasks can appear in snapshots and model context. Protect the data directory and any backups as you would your browser profile.
+
+Setup launches a regular browser with a dedicated profile and no automation connection. Finish any active browser tasks first. Browser actions are unavailable while setup is open. Task windows start with fresh tabs and Playwright's default extension blocking. The browser uses the desktop's normal key store, so older profiles may need to sign in again. Use the same OS account, desktop session, browser executable and data directory for setup and task execution.
+
+Tonk does not copy existing cookies, import password files or run vault CLI commands. Bitwarden support uses its browser extension. Never paste vault tokens, passwords or one-time codes into chat. If the bundled browser cannot install extensions, set `TONK_CHROMIUM_PATH` to an installed compatible desktop Chrome or Chromium executable before starting tonk.
+
+Setup requires the local desktop and a working Chrome sandbox. A remote preview cannot launch a sign-in window on your own computer. On a headless server, run tonk locally instead for this workflow.
+
+For visible browser windows during tasks:
 
 ```sh
 TONK_BROWSER_VISIBLE=1 npm start
 ```
 
-Browser cookies live outside Git under `.tonk/browser/`. Each task has its own browser profile; that profile persists when the task resumes. Browser sessions remain open during a question so you can complete a login in visible mode. Cross-task account sharing and managed credential integrations are not implemented.
+Chrome uses one persistent profile in `.tonk/browser/shared/` per data directory. Each task controls its own tabs and popups. All tasks can use the same signed-in accounts, cookies and site storage. Use separate data directories for different people or trust boundaries. Existing per-task profiles stay untouched, so sign in again in the new shared profile. Chrome closes when the last task releases its tabs. Sites decide which logins survive a restart.
 
-Ask naturally, for example: “Open Gmail so I can sign in.” The agent is instructed to pause for necessary sign-in or other manual steps itself, then inspect the page after your reply. You do not need to name an internal command. This handoff is guided by the model prompt, not automatic website-specific login detection.
+### Watch or help a task
 
-Open window-mode sessions have **Show browser** and **Minimize browser** controls on their task cards and in task details. These control the existing native Chromium window without restarting it, navigating away, or closing the session. Minimize sends the window to the taskbar or dock; it does not switch the session to headless mode. Windows appear on the computer running tonk, so WSL needs GUI support. This version has no embedded viewer for a remote browser. Headless sessions cannot be made visible without restarting tonk with the flag above.
+Open **Work**, find the task and select **View Chrome**. The viewer requests frames only while open. It works with headless Chromium too. While tonk waits for an answer, choose **Take control**, check the displayed site origin, and click, type or scroll directly in the page. Press Escape to close the viewer. Reply to the task to resume the agent. Navigation ends manual control until you opt in again. The viewer forwards individual keys to the host and supports basic text input. Use the native window for complex shortcuts, clipboard, passkeys or a site that needs desktop integration.
+
+In window mode **Show browser** focuses that task’s tab. **Minimize browser** affects the shared window. The browser remains open across questions while the service runs. A service restart loses live tabs and unsaved forms. Check the current account and state before continuing.
+
+### Inspect and operate Chrome
+
+The Bash interface uses Playwright for both browser actions and web reads/searches. The default observation is an accessibility tree including frame content. Each snapshot replaces the previous references. Take a fresh snapshot after navigation or a handoff. Use the actual refs in your output in place of the examples below.
+
+```sh
+tonk browser open https://example.com
+tonk browser snapshot
+tonk browser find 'Search'
+tonk browser act '[["fill","e12","travel"],["click","e13"],["wait","Results"]]'
+tonk browser text
+tonk browser screenshot
+tonk browser tabs
+tonk browser new https://example.org
+tonk browser switch t1
+tonk browser close
+```
+
+An action batch accepts up to eight click, fill, type, press, scroll or wait operations. Check the completed count, error and resulting state before taking another action. A submitted action may already have taken effect. Use `tonk browser download REF FILE` to click a download link and save a new file at the workspace root. Use `tonk browser upload REF FILE` for a file input. Uploads require a regular file at the workspace root up to 16 MiB.
+
+The Chrome MCP server is mounted alongside tonk in each MCPFS guest. MCPFS preserves the URI scheme and authority in resource paths. Resource reads are live. A screenshot file read returns PNG bytes inside the guest. The screenshot command explicitly sends an image to the model.
+
+```sh
+cd /mcp/chrome
+./tools/open --url https://example.com
+cat resources/chrome/page/snapshot.yaml
+cat resources/chrome/page/page.txt
+cat resources/chrome/page/url.txt
+cat resources/chrome/page/tabs.json
+./tools/click --ref e42
+cat resources/chrome/page/screenshot.png > /tmp/viewport.png
+```
+
+Keep credentials out of prompts and commands. Browser output can enter task history and model context. Common sensitive fields are masked in screenshots and textbox values are omitted from snapshots. Other page content can still reveal private information. Only grant access to accounts appropriate for this workspace.
 
 ### Try it
 
@@ -52,6 +104,8 @@ Open window-mode sessions have **Show browser** and **Minimize browser** control
 Generated files can be downloaded from task details. Tasks show live command records and separate verification evidence. Memory can be searched, edited, and removed in the UI.
 
 ### Interface
+
+Dark mode is on by default. Toggle it in **Settings**. The choice stays in this browser. **Advanced settings** contains worker limits and installed capabilities.
 
 Start in Chat, then use **Work** to review questions, active tasks, and completed results. **Needs you** brings questions, failures, and interrupted tasks to the front. Conversation activity stays beside the conversation it belongs to, and the composer keeps separate drafts when you switch conversations.
 
@@ -69,9 +123,9 @@ The interface uses the existing tonk tank mark, forest-green navigation, and ora
 | Delegation | Independent workspaces, shared readable memory, configurable worker concurrency, completion events waking parents. |
 | Memory | Automatic command episodes and before/after workspace snapshots; explicitly curated facts; Git history and historical file lookup. |
 | Verification | Actual verification-command exit/output/revision records; evidence marked stale after later file changes or unavailable snapshots. |
-| Browser | Playwright navigation, element refs, clicking, typing, key presses, screenshots, isolated persistent task profiles. |
+| Browser | Playwright snapshots, task tabs, shared profile, file transfers, on-demand screenshots and interactive handoff. |
 | Web | Text retrieval and best-effort DuckDuckGo HTML search, with explicit errors when a service blocks access. |
-| Execution | Native Bash or real Debian Linux/Bash inside Unkernel WebAssembly, with a host command bridge and filesystem mounts. |
+| Execution | Debian Bash in Unkernel WebAssembly, with task tools exposed through OpenAI MCPFS and guest FUSE when installed. |
 
 This is a runnable first version, not complete Instinct parity. Phone calls, SMS, built-in email/calendar OAuth connectors, payment/booking integrations, voice input, push notifications, and multi-user remote hosting are not implemented. Service actions currently go through Bash or a browser where you have provided access. External actions still need your instructions; prompt guidance is not an enforcement boundary for arbitrary shell code.
 
@@ -90,7 +144,7 @@ The default is three concurrent workers, configurable from one to eight. Delegat
 - Parents reconcile completed children at startup, recovering a missed wake event.
 - An in-flight task becomes **interrupted**; an unfinished command has an **unknown** outcome. It is never blindly replayed.
 - Explicit resume tells the model to inspect recorded and external state before acting again.
-- Cancellation stops the task and its descendants; native subprocess groups or the guest VM are stopped.
+- Cancellation stops the task and its descendants; each affected guest VM stops.
 
 External services cannot generally be rolled back. This system does not claim exactly-once delivery for arbitrary browser actions or shell commands.
 
@@ -127,7 +181,7 @@ The two repositories have different revision namespaces. `memory get --at` reads
 
 Deleting a memory removes it from the current view; prior Git commits retain it. `.tonk/settings.json`, browser cookies, homes, temporary directories, and SQLite are not added to these repositories. Files with common secret names, dependency directories, and files over 16 MiB are excluded from workspace snapshots. A snapshot failure is recorded and execution can continue.
 
-Snapshots are filesystem scans, not atomic filesystem or process checkpoints. They do not rewind a running process, restore an external service, or capture all of the computer's state. Unkernel's binary VM snapshot mechanism is not wired into this first version; durable workspace files and task records provide recovery. Keep the distinction explicit when extending it.
+Git snapshots record workspace files. They cannot undo an external action. Separately, at a planned wait, tonk attempts to checkpoint the idle Unkernel guest into a private file in `.tonk/guests/`. The next command restores that guest and reconnects MCPFS. The checkpoint is consumed after successful startup and discarded on task completion or cancellation. Checkpoints may contain sensitive guest memory. A failed checkpoint emits `guest.checkpoint_failed` and durable workspace files still survive. Restore requires compatible Unkernel, image and mount settings. Network connections and live browser processes are outside the checkpoint.
 
 ### Goal evidence
 
@@ -141,18 +195,34 @@ The host executes the check after the current invocation and appends its **actua
 
 If Lean is installed in the chosen execution environment, `tonk verify 'lake build'` can run it like any checker. There is no bundled Lean project, proof generator, or assertion that ordinary tests are formal proofs.
 
-## Worker backends
+## Task execution
 
-**Local Bash** is the default. It runs with your user permissions, in a task directory, with a separate HOME and a minimal environment. Provider API keys are not passed as environment variables. This is not an OS sandbox: a process with your permissions may read other files you can read. Use Unkernel or a dedicated OS account when isolation matters.
+Every task, child task and verification command runs in an Unkernel ARM64 Debian guest. The first execution downloads the versioned Debian image and caches it. Old settings that selected native execution now use Unkernel. A guest startup failure stops execution. Node still handles the UI, scheduling, provider calls, SQLite, Git and Chromium on the host.
 
-**Unkernel** is a pinned optional dependency. Select it in Settings. The first execution downloads its Debian image; subsequent use uses its cache. It runs real Bash on aarch64 Linux emulated inside WebAssembly. The host exposes:
+### OpenAI MCPFS
+
+The cloud setup builds [OpenAI MCPFS](https://github.com/openai/mcpfs) for the guest. On Debian 13 x86-64, run `bash scripts/build-mcpfs.sh` from the project root with Bash, curl, APT, Debian archive keys, a C toolchain and standard Unix tools. It downloads a pinned Rust toolchain and cross-compiler packages into a user cache and installs the driver under `.tonk-tools/`. Other hosts can supply a compatible ARM64 Linux driver through `TONK_MCPFS_PATH` or skip the build. Restart tonk after installing the driver.
+
+When the driver is present, the guest mounts task-specific stdio MCP servers at `/mcp` with read-only FUSE. The host needs no FUSE device. The normal `tonk` CLI routes through the mounted tools. Without a driver it uses Unkernel's direct command bridge. A configured driver that fails to mount produces a command error.
+
+Inside a task, try these commands.
+
+```sh
+cat /mcp/resources/tonk/task/current.json
+cat /mcp/resources/tonk/memory/index.json
+cat /mcp/resources/tonk/commands/help.txt
+/mcp/tools/memory '{"args":["search","travel"]}'
+tonk memory search travel
+```
+
+OpenAI describes MCPFS as a developer demo. The two built-in servers provide tonk and Chrome tools. Executing a tool can change state even on a read-only mount. The workspace and durable file views continue to use Unkernel's 9p mounts.
 
 - `/workspace`: this task's writable directory.
 - `/agent/memory`: read-only memory/episode files.
 - `/agent/history`: read-only archived transcripts.
-- `tonk`: host-backed command, preserving the single Bash tool interface.
+- `/mcp`: tools and resources when MCPFS is installed.
 
-VMs are released when a task pauses or finishes; workspace files persist. Packages installed only in guest root storage and unsaved process state do not survive that release. Network access is enabled through Unkernel's host networking backend. Browser automation remains on the host and returns actual screenshots to the model.
+VMs are released when a task pauses or finishes. Workspace files persist independently of checkpoints. Network access uses Unkernel's host networking backend. Chromium runs on the host.
 
 Dependencies are pinned in the lockfile. Unkernel is evolving; its smoke test is an explicit compatibility check, not a performance benchmark.
 
@@ -160,6 +230,7 @@ Dependencies are pinned in the lockfile. Unkernel is evolving; its smoke test is
 
 | Variable | Meaning |
 | --- | --- |
+| `TONK_MCPFS_PATH` | Host path to an ARM64 Linux `mcpfs-fusefs` executable. Defaults to `.tonk-tools/mcpfs-fusefs` when present. |
 | `TONK_PORT` | Local HTTP port; default `3210`. |
 | `TONK_DATA_DIR` | Durable state directory; default project `.tonk/`. |
 | `TONK_API_KEY` | Optional provider key; overrides a stored key. |
@@ -185,11 +256,13 @@ For backups, stop the service and copy the entire configured data directory. Mem
 npm test
 npm run test:wasm
 npm run test:browser
+npm run test:bombadil
 ```
 
-- `npm test`: provider serialization, context/tool ordering, native execution, real Git contents, durable task transitions, scheduling, recovery, HTTP+CLI integration, verification, artifact download, and local HTTP boundaries.
+- `npm test`: provider serialization, context/tool ordering, guest execution, real Git contents, durable task transitions, scheduling, recovery, HTTP+CLI integration, verification, artifact download, and local HTTP boundaries.
 - `test:wasm`: a real Unkernel guest runs Bash, calls the host bridge, reads mounted memory/history, changes a durable file, and checks Git revisions.
 - `test:browser`: desktop/mobile UI workflow using a clearly labeled deterministic test model. Requires an installed browser. It checks settings, chat, real Bash/files/Git, memory editing/search, history, and resuming a question.
+- `test:bombadil` runs six randomized browser scenarios with [Antithesis Bombadil](https://github.com/antithesishq/bombadil) on isolated local data. See [validation](VALIDATION.md) for trace inspection and replay.
 - `TONK_TEST_UNKERNEL=1 npm test` also includes the optional real-WASM cancellation/recovery test.
 
 No paid provider inference or real third-party account action is part of the deterministic suite. No Terminal-Bench score is claimed.
@@ -201,7 +274,7 @@ No paid provider inference or real third-party account action is part of the det
 | `src/server.mjs` | Local HTTP API, live events, UI serving, artifact downloads. |
 | `src/engine.mjs` | Persistent work queue, model loop, delegation, waits, checks, command bridge. |
 | `src/store.mjs` | SQLite state, settings, memory projections and Git history. |
-| `src/runtime.mjs` | Native/WASM execution, snapshots, cancellation. |
+| `src/runtime.mjs` | Unkernel execution, snapshots, cancellation. |
 | `src/model.mjs` | Provider adapters, prompt, context compaction, image payloads. |
 | `src/web.mjs` | Web retrieval, search, browser sessions and screenshots. |
 | `bin/` | Shell-facing `tonk` commands and app launcher. |

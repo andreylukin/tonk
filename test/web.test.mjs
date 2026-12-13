@@ -14,13 +14,15 @@ function chromiumFixture({ windowState = 'maximized', launchGate, onLaunch } = {
       const context = new EventEmitter();
       context.closed = false; context.closeCount = 0; context.windowState = windowState;
       const page = {
+        url: () => 'about:blank',
         foregroundCount: 0, navigationCount: 0,
         setDefaultTimeout() {},
         isClosed: () => context.closed,
         async bringToFront() { this.foregroundCount++; },
         async goto() { this.navigationCount++; },
       };
-      context.pages = () => context.closed ? [] : [page];
+      context.newPage = async () => page;
+      context.pages = () => [];
       context.close = async () => { if (!context.closed) { context.closed = true; context.closeCount++; context.emit('close'); } };
       context.newCDPSession = async target => {
         assert.equal(target, page);
@@ -139,4 +141,17 @@ test('page creation failure closes the launched context and permits a clean retr
   assert.equal(session.context, f.contexts[1]);
   assert.equal(session.context.closeCount, 0);
   assert.equal(f.web.state('task').active, true);
+});
+
+test('Chrome restored tabs cannot become the first task tab', async t => {
+  let closed = 0;
+  const f = await fixture(t, {onLaunch(context) {
+    context.pages = () => [{url: () => 'https://login.example.test', close: async () => { closed++; }}];
+    context.newPage = async () => context.page;
+  }});
+  const session = await f.web.session('task');
+  assert.equal(closed, 1);
+  assert.equal(session.page.url(), 'about:blank');
+  assert.equal(session.tabs.size, 1);
+  assert.ok(!f.launches[0].options.ignoreDefaultArgs.includes('--disable-extensions'));
 });

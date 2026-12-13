@@ -60,6 +60,13 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
         req.on('close', () => { clearInterval(heartbeat); subscribers.delete(res); }); return;
       }
       if (path === '/api/state' && method === 'GET') return json(res, engine.state(url.searchParams.get('conversationId')));
+      if (path === '/api/browser/setup' && method === 'POST') {
+        if (!loopbackHost.test(reqHost) || origin !== 'http://' + reqHost || req.headers['x-tonk-setup'] !== 'open')
+          return json(res, { error: 'Open Settings on the local tonk desktop.' }, 403);
+        if (Object.keys(await body(req)).length) throw new Error('Browser setup takes no arguments.');
+        await engine.web.startSetup();
+        return json(res, { status: engine.web.setupStatus() });
+      }
       if (path === '/api/settings' && method === 'GET') return json(res, engine.store.publicSettings());
       if (path === '/api/settings' && method === 'PUT') { const result = engine.store.saveSettings(await body(req)); engine.changed('settings.updated'); engine.kick(); return json(res, result); }
       if (path === '/api/conversations' && method === 'POST') return json(res, engine.createConversation(), 201);
@@ -69,12 +76,20 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
       if (memory && method === 'DELETE' && !memory[2]) { const result = engine.store.removeMemory(memory[1]); engine.emit('change'); return json(res, { ok: true, ...result }); }
       if (memory && method === 'GET') return json(res, memory[2] ? engine.store.history(memory[1]) : engine.store.get('memories', memory[1]));
       if (path === '/api/history' && method === 'GET') return json(res, { snapshots: engine.store.history().map(({ revision, title, createdAt }) => ({ hash: revision, message: title, createdAt })) });
-      const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)(?:\/(reply|cancel|resume|files|browser))?$/);
+      const taskRoute = path.match(/^\/api\/tasks\/([\w-]+)(?:\/(reply|cancel|resume|files|browser|view))?$/);
       if (taskRoute) {
         const [, taskId, action] = taskRoute, task = engine.store.get('tasks', taskId);
         if (!task) return json(res, { error: 'Task not found' }, 404);
         if (method === 'GET' && !action) return json(res, { task: engine.publicTask(task), commands: engine.store.list('commands', c => c.taskId === taskId), events: engine.store.list('events', e => e.taskId === taskId), files: await filesIn(join(engine.store.dataDir, 'workspaces', taskId)) });
         if (method === 'POST') {
+          if (action === 'view') {
+            if (!origin || !req.headers['content-type']?.startsWith('application/json')) return json(res, {error:'Same-origin browser required'}, 403);
+            const canControl = () => {
+              const current = engine.store.get('tasks', taskId);
+              return current?.status === 'waiting' && current.waitReason === 'question';
+            };
+            return json(res, await engine.web.view(taskId, await body(req), canControl));
+          }
           if (action === 'browser') return json(res, await engine.browserWindow(taskId, (await body(req)).action));
           if (action === 'reply') engine.reply(taskId, (await body(req)).content);
           else if (action === 'cancel') engine.cancel(taskId);
@@ -95,7 +110,7 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
       if (path.startsWith('/api/') || path.startsWith('/internal/')) return json(res, { error: 'Not found' }, 404);
       if (method !== 'GET' && method !== 'HEAD') return json(res, { error: 'Method not allowed' }, 405);
       const filename = path === '/' ? 'index.html' : path.slice(1);
-      if (!['index.html', 'app.js', 'styles.css', 'tank.svg'].includes(filename)) return json(res, { error: 'Not found' }, 404);
+      if (!['index.html', 'app.js', 'theme.js', 'styles.css', 'tank.svg'].includes(filename)) return json(res, { error: 'Not found' }, 404);
       const data = await readFile(join(project, 'public', filename));
       res.writeHead(200, { 'content-type': MIME[extname(filename)] || 'application/octet-stream', 'cache-control': 'no-cache', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" });
       res.end(method === 'HEAD' ? undefined : data);
