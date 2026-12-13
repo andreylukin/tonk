@@ -63,7 +63,10 @@
                   <details id="mcp-custom"><summary>Add server</summary>
                     <label>Server name<input id="mcp-name" placeholder="research" autocomplete="off"></label>
                     <label>HTTPS endpoint<input id="mcp-url" placeholder="https://example.com/mcp" autocomplete="off"></label>
-                    <label>OAuth origin (if different)<input id="mcp-auth" placeholder="https://auth.example.com" autocomplete="off"></label>
+                    <label>OAuth origins (space-separated, if different)<input id="mcp-auth" placeholder="https://auth.example.com" autocomplete="off"></label>
+                    <label>OAuth client ID (if pre-registered)<input id="mcp-client-id" autocomplete="off"></label>
+                    <label>OAuth client secret<input id="mcp-client-secret" type="password" autocomplete="off"></label>
+                    <label>OAuth scopes (space-separated, optional)<input id="mcp-scopes" autocomplete="off"></label>
                     <button class="secondary-button" type="button" id="mcp-add">Connect server</button>
                   </details>
                   <p id="mcp-status" role="status" class="field-help"></p>

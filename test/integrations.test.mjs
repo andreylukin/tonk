@@ -274,3 +274,76 @@ test('a late OAuth callback cannot grant access after the chat request is cancel
   assert.equal(f.paths.includes('/token'),false);
   assert.equal(engine.state().tasks[0].status,'cancelled');
 });
+
+test('pre-registered OAuth client skips dynamic registration, narrows scopes and requests offline access', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(),'tonk-google-oauth-'));
+  const f = {dataDir, paths:[], tokenAuth:[]};
+  const READONLY = 'https://www.googleapis.com/auth/gmail.readonly';
+  const SEND = 'https://www.googleapis.com/auth/gmail.send';
+  const google = 'https://gmailmcp.googleapis.com';
+  const accounts = 'https://accounts.google.com';
+  const oauth2 = 'https://oauth2.googleapis.com';
+  const server = createServer(async (req,res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const reply = (data,status=200,headers={}) => {
+      res.writeHead(status,{'content-type':'application/json',...headers});
+      res.end(JSON.stringify(data));
+    };
+    f.paths.push(req.url);
+    if (req.url.startsWith('/.well-known/oauth-protected-resource'))
+      return reply({resource:google+'/mcp/v1',authorization_servers:[accounts],scopes_supported:[READONLY,SEND]});
+    if (req.url === '/.well-known/oauth-authorization-server') return reply({
+      issuer:accounts,authorization_endpoint:accounts+'/authorize',token_endpoint:oauth2+'/token',
+      response_types_supported:['code'],code_challenge_methods_supported:['S256'],
+      token_endpoint_auth_methods_supported:['client_secret_basic']
+    });
+    if (req.url === '/register') return reply({error:'dynamic_registration_not_supported'},400);
+    if (req.url === '/token') {
+      f.tokenAuth.push(req.headers.authorization || '');
+      const params = new URLSearchParams(body);
+      if (params.get('code') !== 'approved') return reply({error:'invalid_grant'},400);
+      return reply({access_token:'google-fixture-access',token_type:'Bearer',refresh_token:'google-fixture-refresh'});
+    }
+    if (req.url !== '/mcp/v1') return reply({},404);
+    if (req.method !== 'POST') return reply({},405);
+    if (req.headers.authorization !== 'Bearer google-fixture-access')
+      return reply({},401,{'www-authenticate':'Bearer resource_metadata="'+google+'/.well-known/oauth-protected-resource/mcp/v1"'});
+    const {id,method,params} = JSON.parse(body);
+    const rpc = result => reply({jsonrpc:'2.0',id,result});
+    if (method === 'initialize') return rpc({protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}});
+    if (method === 'notifications/initialized') { res.writeHead(202); return res.end(); }
+    if (method === 'tools/list') return rpc({tools:[tool]});
+    reply({},400);
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  f.app = await createApp({dataDir,port:0});
+  f.manager = f.app.engine.integrations;
+  f.manager.request = (url,init) => fetch('http://127.0.0.1:'+server.address().port+url.pathname,init);
+  t.after(async () => { await f.app.close(); server.close(); await rm(dataDir,{recursive:true,force:true}); });
+
+  const consent = await f.manager.connect({
+    id:'google', url:google+'/mcp/v1',
+    authOrigin:accounts+' '+oauth2,
+    clientId:'gid', clientSecret:'gsecret', scopes:READONLY
+  }, f.app.url);
+  const authorization = new URL(consent.authorization);
+  assert.equal(authorization.origin,accounts);
+  assert.equal(authorization.searchParams.get('client_id'),'gid');
+  assert.equal(authorization.searchParams.get('scope'),READONLY);
+  assert.equal(authorization.searchParams.get('access_type'),'offline');
+  assert.equal(authorization.searchParams.get('redirect_uri'),f.app.url+'/oauth/mcp/callback');
+  assert.equal(authorization.searchParams.get('code_challenge_method'),'S256');
+  assert.ok(!f.paths.includes('/register'));
+
+  const state = authorization.searchParams.get('state');
+  const done = await f.manager.callback(new URLSearchParams({state,code:'approved'}),f.app.url);
+  assert.equal(done.connected,true);
+  assert.equal(done.count,1);
+  assert.equal(f.tokenAuth[0],'Basic '+Buffer.from('gid:gsecret').toString('base64'));
+  assert.equal(f.manager.list()[0].id,'google');
+
+  await assert.rejects(
+    f.manager.connect({id:'other',url:google+'/mcp/v1',clientId:'gid'},f.app.url),
+    /client ID and secret/);
+});
