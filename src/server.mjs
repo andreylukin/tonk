@@ -27,7 +27,7 @@ async function filesIn(dir, prefix = '', result = []) {
   return result;
 }
 
-export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(project, '.tonk'), port = Number(process.env.TONK_PORT || 3210), model, runtime, web } = {}) {
+export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(project, '.tonk'), port = Number(process.env.TONK_PORT || 3210), model, runtime, web, phone } = {}) {
   const engine = new Engine({ dataDir, model, runtime, web });
   let stopping = false;
   const subscribers = new Set();
@@ -60,7 +60,11 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
         const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 25000); heartbeat.unref();
         req.on('close', () => { clearInterval(heartbeat); subscribers.delete(res); }); return;
       }
-      if (path === '/api/state' && method === 'GET') return json(res, engine.state(url.searchParams.get('conversationId')));
+      if (path === '/api/state' && method === 'GET') {
+        const state = engine.state(url.searchParams.get('conversationId'));
+        if (phone) state.phoneEnabled = true;
+        return json(res, state);
+      }
       const appOrigin = reqHost === tonkHost ? 'https://' + reqHost : 'http://' + reqHost;
       if (path === '/oauth/mcp/callback' && method === 'GET') {
         let success = false;
@@ -98,7 +102,17 @@ export async function createApp({ dataDir = process.env.TONK_DATA_DIR || join(pr
       const projectRoute = path.match(/^\/api\/projects\/([\w-]+)$/);
       if (projectRoute && method === 'PUT') return json(res, engine.saveProject(await body(req),projectRoute[1]));
       if (path === '/api/conversations' && method === 'POST') return json(res, engine.createConversation((await body(req)).projectId), 201);
-      if (path === '/api/chat' && method === 'POST') { const task = engine.createTask(await body(req)); return json(res, task, 202); }
+      if (path === '/api/chat' && method === 'POST') {
+        const input = await body(req);
+        if (Object.hasOwn(input, 'phone')) {
+          if (phone && origin === appOrigin && req.headers['x-tonk-phone'] === 'manage') {
+            try { return json(res, await phone.control(req.headers.cookie, input.phone)); }
+            catch { /* Never expose verifier failures. */ }
+          }
+          return json(res, {error:'Authenticated owner session required.'}, 403);
+        }
+        return json(res, engine.createTask(input), 202);
+      }
       if (path === '/api/memories' && method === 'POST') { const memory = engine.store.saveMemory(await body(req)); engine.emit('change'); return json(res, memory, 201); }
       const memory = path.match(/^\/api\/memories\/([\w-]+)(\/history)?$/);
       if (memory && method === 'DELETE' && !memory[2]) { const result = engine.store.removeMemory(memory[1]); engine.emit('change'); return json(res, { ok: true, ...result }); }
@@ -163,8 +177,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (values.host && values.host !== '127.0.0.1' && values.host !== 'localhost') throw new Error('This version supports local loopback hosting only');
   const port = values.port === undefined ? Number(process.env.TONK_PORT || 3210) : Number(values.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Port must be an integer between 1 and 65535');
-  const app = await createApp({ port });
+  // Login-only staging: the phone surface is off unless TONK_LIVE_PHONE=dry. It then only shows the owner check.
+  const { startOwnerCheck } = await import('./phone-owner-check.mjs');
+  const live = await startOwnerCheck(process.env);
+  const app = await createApp({ port, phone: live?.bridge });
   console.log(`\n  tonk · your personal agent\n  ${app.url}\n  Data: ${app.engine.store.dataDir}\n\n  Open Settings to connect a model. Keep this process running for scheduled work.\n`);
   let closing = false;
-  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => { if (closing) return; closing = true; await app.close(); process.exit(0); });
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => { if (closing) return; closing = true; await app.close(); await live?.close(); process.exit(0); });
 }
