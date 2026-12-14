@@ -22,6 +22,7 @@
       <button class="new-chat" id="new-chat"><span data-icon="plus"></span><span>New chat</span><kbd id="new-chat-shortcut">⌘ K</kbd></button>
       <nav class="navigation" aria-label="Main navigation">
         <button class="nav-item selected" data-view="chat"><span data-icon="chat"></span><span>Chat</span></button>
+        <button class="nav-item hidden" id="open-phone"><span data-icon="chat"></span>Private phone</button>
         <button class="nav-item" id="open-projects"><span data-icon="folder"></span>Projects</button>
         <button class="nav-item" data-view="tasks"><span data-icon="tasks"></span><span>Work</span><span class="nav-count hidden" id="task-count">0</span></button>
         <button class="nav-item" data-view="memory"><span data-icon="memory"></span><span>Memory</span><span class="nav-count hidden" id="memory-count">0</span></button>
@@ -103,6 +104,16 @@
       </div>
     </main>
   </div>
+  <dialog class="modal" id="phone-dialog" aria-labelledby="phone-title">
+    <div class="modal-heading"><h2 id="phone-title">Private phone</h2><button class="icon-button" data-close="phone-dialog" aria-label="Close phone"><span data-icon="close"></span></button></div>
+    <p class="field-note">Staging · Phone-only context · No tools or recording</p>
+    <section id="phone-turns" aria-live="polite"></section>
+    <div class="modal-footer">
+      <button class="text-button" data-phone="disconnect">Disconnect</button>
+      <button class="text-button" data-phone="pair">New codes</button>
+      <button class="primary-button" data-phone="status">Refresh</button>
+    </div>
+  </dialog>
   <dialog id="search-dialog" class="modal" aria-labelledby="search-title">
     <div class="modal-heading">
       <h2 id="search-title">Search chats</h2>

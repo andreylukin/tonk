@@ -668,3 +668,9 @@ img { display: block; }
   .work-group .task-card .task-card-actions button { min-height:42px; }
   .task-card .task-card-actions .view-request { min-width:100px; }
 }
+
+#phone-turns { margin-top:20px; font-size:.9rem; overflow-wrap:anywhere; }
+#phone-turns article { padding:14px 0; border-top:1px solid var(--line); }
+#phone-turns strong { color:var(--accent); font-size:.75rem; }
+#phone-turns p { margin:8px 0; }
+#phone-turns article p:last-child { color:var(--ink); }
