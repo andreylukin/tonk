@@ -453,7 +453,6 @@ $('browser-setup').addEventListener('click', async () => {
   renderBrowserSetup();
 });
 function render() {
-  setHidden($('open-phone'), !state.phoneEnabled);
   renderIntegrations();
   renderBrowserSetup();
   updateReplyContext();
@@ -1168,42 +1167,3 @@ function connectEvents() {
   events.addEventListener('error',()=>markConnection(false));
 }
 connectEvents();
-
-// Keep codes and phone text out of drafts, Markdown, task state and chat history.
-const phoneDialog = $('phone-dialog'), turns = $('phone-turns');
-let phoneRequest = 0, clearPhone;
-function forgetPhone() {
-  phoneRequest++;
-  clearTimeout(clearPhone);
-  turns.replaceChildren();
-}
-async function managePhone(action) {
-  forgetPhone();
-  const request = phoneRequest;
-  try {
-    const result = await api('/api/chat',{method:'POST',headers:{'x-tonk-phone':'manage'},body:{phone:action}});
-    if (request !== phoneRequest || !phoneDialog.open) return;
-    clearPhone = setTimeout(()=>phoneDialog.close(), 120000);
-    if (result.pin && result.callOnly) {
-      turns.append(el('p','','Enter this one-time code on the call keypad within two minutes.'), el('code','',result.pin));
-      return;
-    }
-    if (result.code) {
-      turns.append(el('p','','Text this within two minutes to pair for ten minutes.'),
-        el('code','','PAIR '+result.code), el('p','','For one incoming call, enter this on the keypad.'),
-        el('code','',result.pin));
-      return;
-    }
-    if (!result.history.length) turns.append(el('p','',result.callOnly ? 'Choose New codes before calling.' : result.paired ? 'Paired. Waiting for messages.' : 'Choose New codes to pair your phone.'));
-    for (const {kind,text,reply} of result.history) {
-      const row = el('article');
-      row.append(el('strong','',kind),el('p','',text),el('p','','Tonk · '+reply));
-      turns.append(row);
-    }
-  } catch {
-    if (request === phoneRequest) turns.textContent = 'Sign in as the owner to manage your phone.';
-  }
-}
-$('open-phone').onclick = () => { phoneDialog.showModal(); managePhone('status'); };
-phoneDialog.onclose = forgetPhone;
-phoneDialog.querySelectorAll('[data-phone]').forEach(button=>button.onclick=()=>managePhone(button.dataset.phone));
